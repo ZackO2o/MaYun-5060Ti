@@ -90,11 +90,12 @@ struct InferRequest {
     int cached_prompt_tokens = 0;
     bool stream = false;
     bool include_usage = false;
-    int max_tokens = 1024;
+    int max_tokens = 8192;
     float temperature = 0.0f;
     float top_p = 0.95f;
     std::string reasoning_effort = "none";
     int thinking_budget = 0; // 0 = auto anti-overthinking safety net; >0 = explicit user budget
+    std::string response_format_type; // "", "json_object", "json_schema"
 
     std::vector<ToolDef> tools;
     std::string forced_tool_name;
@@ -644,8 +645,28 @@ private:
             }
             return defv;
         };
-        int mt = (int)first_num({"max_tokens", "max_completion_tokens", "max_output_tokens"}, 1024.0);
-        req->max_tokens = std::clamp(mt, 1, 32768);
+        bool explicit_mt = false;
+        int mt = 8192;
+        for (const char* k : {"max_tokens", "max_completion_tokens", "max_output_tokens"}) {
+            const JsonVal* v = j.get(k);
+            if (!v || v->type == JsonVal::Null) continue;
+            if (v->type != JsonVal::Number || !std::isfinite(v->num) || std::floor(v->num) != v->num) {
+                err = std::string(k) + " must be an integer";
+                return false;
+            }
+            if (v->num < 1.0) {
+                err = std::string(k) + " must be at least 1";
+                return false;
+            }
+            if (v->num > (double)max_ctx_) {
+                err = std::string(k) + " exceeds maximum context length (" + std::to_string(max_ctx_) + ")";
+                return false;
+            }
+            mt = (int)v->num;
+            explicit_mt = true;
+            break;
+        }
+        req->max_tokens = mt;
         req->temperature = std::max(0.0f, (float)first_num({"temperature"}, 0.0));
         req->top_p = std::clamp((float)first_num({"top_p"}, 0.95), 1e-4f, 1.0f);
         req->reasoning_effort = "none";
@@ -768,10 +789,30 @@ private:
 
         std::string rf_schema;
         if (const JsonVal* rf = j.get("response_format")) {
-            if (rf->type == JsonVal::Object && rf->get("type")) {
+            if (rf->type != JsonVal::Null) {
+                if (rf->type != JsonVal::Object || !rf->get("type") || rf->get("type")->type != JsonVal::String) {
+                    err = "Invalid response_format: expected object with string field 'type'";
+                    return false;
+                }
                 std::string t = rf->get("type")->as_str();
-                if (t == "json_schema" && rf->get("json_schema") && rf->get("json_schema")->get("schema")) rf_schema = MiniJson::stringify(*rf->get("json_schema")->get("schema"));
-                else if (t == "json_object") rf_schema = "{\"type\":\"object\"}";
+                if (t == "text") {
+                    req->response_format_type.clear();
+                } else if (t == "json_object") {
+                    req->response_format_type = "json_object";
+                    rf_schema = "{\"type\":\"object\"}";
+                } else if (t == "json_schema") {
+                    const JsonVal* js_obj = rf->get("json_schema");
+                    const JsonVal* sch = (js_obj && js_obj->type == JsonVal::Object) ? js_obj->get("schema") : nullptr;
+                    if (!sch || sch->type != JsonVal::Object) {
+                        err = "Invalid response_format: json_schema.schema must be an object";
+                        return false;
+                    }
+                    req->response_format_type = "json_schema";
+                    rf_schema = MiniJson::stringify(*sch);
+                } else {
+                    err = "Invalid response_format.type: must be 'text', 'json_object', or 'json_schema'";
+                    return false;
+                }
             }
         }
 
@@ -974,6 +1015,12 @@ private:
         }
         if (req->prompt_ids.empty()) { err = "Empty prompt"; return false; }
         if ((int)req->prompt_ids.size() >= max_ctx_ - 4) { err = "Prompt exceeds max_ctx"; return false; }
+        if (explicit_mt && (int64_t)req->prompt_ids.size() + (int64_t)req->max_tokens > (int64_t)max_ctx_) {
+            err = "This model's maximum context length is " + std::to_string(max_ctx_) +
+                  " tokens, however you requested " + std::to_string((int64_t)req->prompt_ids.size() + (int64_t)req->max_tokens) +
+                  " tokens (" + std::to_string(req->prompt_ids.size()) + " in prompt; " + std::to_string(req->max_tokens) + " for completion)";
+            return false;
+        }
         req->max_tokens = std::min(req->max_tokens, std::max(1, max_ctx_ - (int)req->prompt_ids.size() - 2));
         return true;
     }
@@ -1010,8 +1057,28 @@ private:
             }
             return defv;
         };
-        int mt = (int)first_num({"max_tokens", "max_completion_tokens"}, 16.0);
-        req->max_tokens = std::clamp(mt, 1, 32768);
+        bool explicit_mt = false;
+        int mt = 16;
+        for (const char* k : {"max_tokens", "max_completion_tokens"}) {
+            const JsonVal* v = j.get(k);
+            if (!v || v->type == JsonVal::Null) continue;
+            if (v->type != JsonVal::Number || !std::isfinite(v->num) || std::floor(v->num) != v->num) {
+                err = std::string(k) + " must be an integer";
+                return false;
+            }
+            if (v->num < 1.0) {
+                err = std::string(k) + " must be at least 1";
+                return false;
+            }
+            if (v->num > (double)max_ctx_) {
+                err = std::string(k) + " exceeds maximum context length (" + std::to_string(max_ctx_) + ")";
+                return false;
+            }
+            mt = (int)v->num;
+            explicit_mt = true;
+            break;
+        }
+        req->max_tokens = mt;
         req->temperature = std::max(0.0f, (float)first_num({"temperature"}, 0.0));
         req->top_p = std::clamp((float)first_num({"top_p"}, 0.95), 1e-4f, 1.0f);
 
@@ -1047,6 +1114,11 @@ private:
         }
         if (req->prompt_ids.empty()) { err = "Empty prompt"; return false; }
         if ((int)req->prompt_ids.size() >= max_ctx_ - 4) { err = "Prompt exceeds max_ctx"; return false; }
+        if (explicit_mt && (int64_t)req->prompt_ids.size() + (int64_t)req->max_tokens > (int64_t)max_ctx_) {
+            err = "This model's maximum context length is " + std::to_string(max_ctx_) +
+                  " tokens, however you requested " + std::to_string((int64_t)req->prompt_ids.size() + (int64_t)req->max_tokens) + " tokens";
+            return false;
+        }
         req->max_tokens = std::min(req->max_tokens, std::max(1, max_ctx_ - (int)req->prompt_ids.size() - 2));
         return true;
     }
@@ -1301,7 +1373,8 @@ private:
             close(fd); return;
         }
 
-        bool structured = (!req->tools.empty() || req->started_in_think || !req->forced_tool_name.empty());
+        bool json_mode = (req->response_format_type == "json_object" || req->response_format_type == "json_schema");
+        bool structured = (!req->tools.empty() || req->started_in_think || !req->forced_tool_name.empty() || json_mode);
         std::string cts = std::to_string(req->created_ts);
 
         if (req->stream) {
@@ -1373,7 +1446,7 @@ private:
                         break;
                     }
                 }
-            } else if (req->forced_tool_name.empty()) {
+            } else if (req->forced_tool_name.empty() && !json_mode) {
                 // Live incremental tag-aware SSE streamer for thinking + tools + plain text (TTFT ~0.08s!)
                 enum StreamState { S_THINK, S_TEXT, S_TOOLBUF };
                 StreamState st_mode = req->started_in_think ? S_THINK : S_TEXT;
@@ -1583,6 +1656,7 @@ private:
                 };
                 strip_end(raw);
                 auto p = parse_qwen4_output(raw, req->tools, req->req_id, req->forced_tool_name, req->started_in_think);
+                if (json_mode) q4_normalize_json_response(p.content, req->response_format_type == "json_object");
                 bool has_tc = !p.tool_calls.empty();
                 if (!is_anth) {
                     bool sr = false;
@@ -1649,6 +1723,7 @@ private:
             }
             ParsedQwen4Output p = structured ? parse_qwen4_output(raw, req->tools, req->req_id, req->forced_tool_name, req->started_in_think) : ParsedQwen4Output{raw, "", {}};
             if (!req->stop_seqs.empty()) { size_t c = 0; if (find_earliest_stop(p.content, req->stop_seqs, c)) p.content.resize(c); }
+            if (json_mode) q4_normalize_json_response(p.content, req->response_format_type == "json_object");
             p.content.resize(valid_utf8_prefix_len(p.content));
             p.reasoning.resize(valid_utf8_prefix_len(p.reasoning));
             bool has_tc = !p.tool_calls.empty();
@@ -1693,7 +1768,7 @@ private:
         int eos2 = eng_->config().im_end_id;
         int32_t think_end_id = tok_->special_id("</think>");
         std::vector<int32_t> close_think_seq = tok_->encode(
-            "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n", true
+            "\n\nI have enough reasoning; I will now give a concise, accurate final answer.\n</think>\n\n", true
         );
         std::vector<int32_t> short_close_think_seq = tok_->encode("\n</think>\n\n", true);
         if (close_think_seq.empty() && think_end_id >= 0) close_think_seq.push_back(think_end_id);
@@ -1785,15 +1860,15 @@ private:
                     a.generated >= a.think_toks + 64) {
                     return false;
                 }
-                // Layer 3: Post-think verbatim 32-token loop breaker (>= 5 exact repeats -> clean stop!)
-                if (!a.req->ignore_eos && a.generated >= 256 && seq_len >= 32 && seq_len <= a.full_seq.size()) {
+                // Layer 3: Post-think verbatim 64-token loop breaker (>= 6 exact repeats -> clean stop; never trips on SVG spokes or tables!)
+                if (!a.req->ignore_eos && a.generated >= 512 && seq_len >= 64 && seq_len <= a.full_seq.size()) {
                     uint64_t h = 14695981039346656037ULL;
-                    size_t base = seq_len - 32;
-                    for (size_t k = 0; k < 32; ++k) {
+                    size_t base = seq_len - 64;
+                    for (size_t k = 0; k < 64; ++k) {
                         h ^= (uint64_t)(uint32_t)a.full_seq[base + k];
                         h *= 1099511628211ULL;
                     }
-                    if (++a.ans_ngrams[h] >= 5) {
+                    if (++a.ans_ngrams[h] >= 6) {
                         a.req->loop_broken.store(true, std::memory_order_relaxed);
                         loop_breaks_.fetch_add(1, std::memory_order_relaxed);
                         return false;
@@ -1867,7 +1942,7 @@ private:
                 (loop_hit || (a.think_budget > 0 && a.think_toks >= a.think_budget))) {
                 int rem_toks = a.req->max_tokens - a.generated;
                 int rem_kv   = a.kv_cap - a.pos - 4;
-                if (rem_toks > (int)close_think_seq.size() + 16 && rem_kv > (int)close_think_seq.size() + 4) {
+                if (a.req->max_tokens > 600 && rem_toks > (int)close_think_seq.size() + 32 && rem_kv > (int)close_think_seq.size() + 4) {
                     a.force_queue = close_think_seq;
                 } else {
                     a.force_queue = short_close_think_seq;
@@ -2153,8 +2228,23 @@ private:
                                     else if (reff == "high") { effort_cap = cap_think_high; aj.doubt_limit = 9; }
                                     else if (reff == "xhigh") { effort_cap = cap_think_xhigh; aj.doubt_limit = 12; }
                                     else { effort_cap = cap_think_med; aj.doubt_limit = 5; }
-                                    int rsv = (pj.req->max_tokens >= 96) ? std::clamp(pj.req->max_tokens / 5, 64, 320) : std::max(16, pj.req->max_tokens / 4);
-                                    aj.think_budget = std::min(effort_cap, std::max(32, pj.req->max_tokens - rsv));
+                                    int mt_budget = pj.req->max_tokens;
+                                    if (mt_budget <= 600) {
+                                        // Tight budgets (e.g. 400): cap thinking <= 20% + 3-tok close -> leaves ~315 tokens for complete non-truncated answer!
+                                        aj.think_budget = std::min(effort_cap, std::max(24, (mt_budget * 20) / 100));
+                                        aj.doubt_limit = std::min(aj.doubt_limit, 3);
+                                    } else if (mt_budget <= 1536) {
+                                        // Medium budgets (e.g. 1024): cap thinking <= 40% so ~600+ tokens remain for the final answer!
+                                        aj.think_budget = std::min(effort_cap, (mt_budget * 40) / 100);
+                                        aj.doubt_limit = std::min(aj.doubt_limit, 5);
+                                    } else if (mt_budget <= 4096) {
+                                        // Default 4096 budget (e.g. SVG / Collatz): leave >= 3000+ tokens for rich structured output!
+                                        int cap_4k = (reff == "low") ? 384 : ((reff == "high") ? 1024 : ((reff == "xhigh") ? 1536 : 512));
+                                        aj.think_budget = std::min(effort_cap, std::min(cap_4k, mt_budget - 1024));
+                                    } else {
+                                        int rsv = std::clamp(mt_budget / 5, 256, 1024);
+                                        aj.think_budget = std::min(effort_cap, std::max(32, mt_budget - rsv));
+                                    }
                                 }
                                 update_think_guard(aj, first, aj.full_seq.size());
                             }

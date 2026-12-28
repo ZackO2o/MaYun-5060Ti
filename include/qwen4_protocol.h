@@ -275,14 +275,23 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
     }
     if (!response_format_schema.empty()) {
         if (!sys_text.empty()) sys_text += "\n\n";
-        sys_text += "Your final response must be valid JSON adhering to this schema: " + response_format_schema;
+        if (response_format_schema == "{\"type\":\"object\"}") {
+            sys_text += "You MUST output ONLY a single raw valid JSON object starting with '{' and ending with '}'. "
+                        "Do NOT wrap it in markdown code fences (no ```json), and do NOT include any prose, comments, or extra text before or after the JSON object.";
+        } else {
+            sys_text += "You MUST output ONLY raw valid JSON (no markdown code fences, no prose before or after) strictly adhering to this JSON Schema: " + response_format_schema;
+        }
     }
 
     std::string r_instr;
-    if (reasoning_effort == "low" || reasoning_effort == "medium" || reasoning_effort == "enabled") {
-        r_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
-    } else if (reasoning_effort == "high" || reasoning_effort == "xhigh") {
-        r_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+    if (reasoning_effort == "low") {
+        r_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to a concise, accurate answer.";
+    } else if (reasoning_effort == "medium" || reasoning_effort == "enabled") {
+        r_instr = "Reasoning effort is set to medium. Think clearly and concisely before giving a direct, accurate answer.";
+    } else if (reasoning_effort == "high") {
+        r_instr = "Reasoning effort is set to high. Think carefully and verify calculations and facts, then give a concise, accurate final answer. If a request requires unavailable live/external data or cannot be verified, state that clearly rather than guessing or fabricating.";
+    } else if (reasoning_effort == "xhigh") {
+        r_instr = "Reasoning effort is set to xhigh. Think thoroughly, verify key steps and assumptions, and give an accurate final answer without fabricating unverified information.";
     }
 
     std::vector<PromptSpan> spans;
@@ -317,14 +326,19 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
         if (!sys_text.empty()) q4_push_span(spans, "\n\n" + sys_text, false);
         q4_push_span(spans, "<|im_end|>", true);
         q4_push_span(spans, "\n", false);
-    } else if (!sys_text.empty() || !r_instr.empty()) {
+    } else {
+        static const char* kNoToolsBoundary =
+            "No external tools, shell, web search, or file access are available in this session. "
+            "Never emit tool-call markup or fabricate tool outputs; if live or external access is needed, clearly state you do not have access.";
         q4_push_span(spans, "<|im_start|>", true);
         q4_push_span(spans, "system\n", false);
         if (!r_instr.empty()) {
-            q4_push_span(spans, r_instr, false);
-            if (!sys_text.empty()) q4_push_span(spans, "\n\n", false);
+            q4_push_span(spans, r_instr + "\n\n", false);
         }
-        q4_push_span(spans, sys_text, false);
+        q4_push_span(spans, kNoToolsBoundary, false);
+        if (!sys_text.empty()) {
+            q4_push_span(spans, "\n\n" + sys_text, false);
+        }
         q4_push_span(spans, "<|im_end|>", true);
         q4_push_span(spans, "\n", false);
     }
@@ -574,6 +588,11 @@ inline ParsedQwen4Output parse_qwen4_output(
             text = text.substr(0, ts) + text.substr(te + 8);
             while (!text.empty() && (text.front() == '\n' || text.front() == '\r')) text.erase(0, 1);
         }
+    }
+
+    if (tools.empty() && forced_tool_name.empty()) {
+        res.content = std::move(text);
+        return res;
     }
 
     auto find_tdef = [&](const std::string& name) -> const ToolDef* {
@@ -832,6 +851,63 @@ inline ParsedQwen4Output parse_qwen4_output(
         }
     }
     return res;
+}
+
+// Strip accidental markdown fences or surrounding prose when `response_format` requests strict JSON (`json_object` / `json_schema`).
+inline void q4_normalize_json_response(std::string& content, bool require_object) {
+    auto trim_ws = [](std::string s) -> std::string {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return "";
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
+    std::string cur = trim_ws(content);
+    if (cur.empty()) return;
+
+    auto ok_json = [&](const std::string& cand) -> bool {
+        JsonVal v;
+        if (!MiniJson::parse(cand, v)) return false;
+        return !require_object || v.type == JsonVal::Object;
+    };
+    if (ok_json(cur)) { content = std::move(cur); return; }
+
+    // 1. Unwrap outer markdown code fence: ```json\n...\n``` or ```\n...\n```
+    if (cur.rfind("```", 0) == 0) {
+        size_t nl = cur.find('\n');
+        size_t end_f = cur.rfind("```");
+        if (nl != std::string::npos && end_f != std::string::npos && end_f > nl) {
+            std::string inner = trim_ws(cur.substr(nl + 1, end_f - (nl + 1)));
+            if (ok_json(inner)) { content = std::move(inner); return; }
+            cur = std::move(inner);
+        }
+    }
+
+    // 2. Scan for the first balanced JSON object (or array when !require_object) that parses cleanly
+    for (size_t i = 0; i < cur.size(); ++i) {
+        char open_c = cur[i];
+        if (open_c != '{' && (require_object || open_c != '[')) continue;
+        char close_c = (open_c == '{') ? '}' : ']';
+        int depth = 0;
+        bool in_str = false, esc = false;
+        for (size_t j = i; j < cur.size(); ++j) {
+            char ch = cur[j];
+            if (in_str) {
+                if (esc) { esc = false; }
+                else if (ch == '\\') { esc = true; }
+                else if (ch == '"') { in_str = false; }
+            } else {
+                if (ch == '"') in_str = true;
+                else if (ch == open_c) ++depth;
+                else if (ch == close_c) {
+                    if (--depth == 0) {
+                        std::string sub = cur.substr(i, j - i + 1);
+                        if (ok_json(sub)) { content = std::move(sub); return; }
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace mayun_q4
