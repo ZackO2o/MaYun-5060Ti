@@ -4,36 +4,40 @@
 
 <br/>
 
+**🌐 English** &nbsp;|&nbsp; [简体中文](README.zh-CN.md) &nbsp;|&nbsp; [日本語](README.ja.md) &nbsp;|&nbsp; [한국어](README.ko.md)
+
+<br/>
+
 [![Release](https://img.shields.io/badge/Release-V1.0.0-10B981?style=for-the-badge&logo=github)](https://github.com/ZackO2o/MaYun-5060Ti/releases)
 [![CUDA](https://img.shields.io/badge/CUDA-13.0%20sm__120a-06B6D4?style=for-the-badge&logo=nvidia)](https://developer.nvidia.com/cuda-toolkit)
 [![Zero-Spill](https://img.shields.io/badge/PTXAS-215%2F215%20Zero--Spill-10B981?style=for-the-badge)](build.sh)
-[![Context](https://img.shields.io/badge/Context-1M%20%2B%2027L%20Vision-8B5CF6?style=for-the-badge)](#引擎架构与核心技术)
-[![Original](https://img.shields.io/badge/Code-100%25%20Original%20C%2B%2B17%2FCUDA-F59E0B?style=for-the-badge)](#项目目录结构)
+[![Context](https://img.shields.io/badge/Context-1M%20%2B%2027L%20Vision-8B5CF6?style=for-the-badge)](#-engine-architecture--core-innovations)
+[![Original](https://img.shields.io/badge/Code-100%25%20Original%20C%2B%2B17%2FCUDA-F59E0B?style=for-the-badge)](#-project-structure)
 [![License](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](LICENSE)
 
-<h3>双卡消费级 RTX 5060 Ti 16GB × 十二年前 Xeon E5 + DDR3 老平台<br/>100% 自研原生 C++17 / CUDA Blackwell 引擎，满血驱动 35B-A3B 多模态 1M 上下文推理</h3>
+<h3>2× Consumer RTX 5060 Ti 16GB × 12-Year-Old Xeon E5 + DDR3-1600 Platform<br/>100% Original C++17 / CUDA Blackwell Engine Driving Full-Precision 35B-A3B Multimodal 1M-Context Inference</h3>
 
-[**实测数据**](#-核心性能实测) · [**硬件配置**](#-测试硬件与软件配置) · [**完整配方 (Recipe)**](#-完整部署配方-recipe) · [**系统架构**](#-引擎架构与核心技术) · [**API 使用**](#-openai-兼容-api-快速上手)
+[**Benchmarks**](#-flagship-performance-benchmarks) · [**Multi-Model Shootout**](#-multi-model-shootout-same-2-rtx-5060-ti-rig) · [**Hardware Specs**](#-test-hardware--software-configuration) · [**Full Recipe**](#-complete-deployment-recipe) · [**Architecture**](#-engine-architecture--core-innovations) · [**API Guide**](#-openai-compatible-api-quick-start)
 
 </div>
 
 ---
 
-## ⚡ 为什么是 MaYun-5060Ti V1.0.0？
+## ⚡ Why MaYun-5060Ti V1.0.0?
 
-市面上跑 `35B-A3B` 混合架构（`30× GDN 线性注意力 + 10× QSA 稀疏注意力 + 256 专家 NVFP4 MoE + 20.5B N-Gram PLE + 27 层原生 BF16 视觉`）往往需要昂贵的数据中心级显卡或大内存统一架构。
+Serving a modern hybrid-architecture **35B-A3B** multimodal model (`30× GDN Linear Attention + 10× QSA Sparse Attention + 256-Expert NVFP4 MoE + 20.5B N-Gram PLE + 27-Layer Native BF16 Vision`) at full **1M context** typically demands costly datacenter GPUs or unified-memory workstations.
 
-**MaYun V1.0.0** 从第一性原理出发，**零 PyTorch / 零 vLLM / 零 llama.cpp 依赖**，用纯原创 C++17 + Blackwell `sm_120a` CUDA 内核，把两张普通消费级 **RTX 5060 Ti 16GB**（无 NVLink，甚至插在 **12 年前的 Intel Xeon E5-2673 v3 + DDR3-1600 + PCIe Gen3 x8** 主板上）压榨到了极致：
+**MaYun V1.0.0** is written **100% from scratch in pure C++17 & Blackwell `sm_120a` CUDA** — **zero PyTorch, zero vLLM, zero llama.cpp**. On just two consumer **RTX 5060 Ti 16GB** GPUs (**no NVLink**, plugged into a **12-year-old Intel Xeon E5-2673 v3 + DDR3-1600 + PCIe Gen3 x8** board), it shatters the PCIe and VRAM walls:
 
-- 🚀 **单流极速 Decode**：代码改写 **`241.6 tok/s`**（TTFT `34.5 ms`）、代码生成 **`211.0 tok/s`**、散文推理 **`169.7 tok/s`**、64K 长文本 **`149.9 tok/s`**，数学无损拒绝采样，绝不降智。
-- 🔥 **真多用户高并发**：8 路并发聚合 **`558.9 tok/s`**（每流仍达 `71.2 tok/s`），4 路并发聚合 **`412.5 tok/s`**（单流破百 `104.2 tok/s`），`C=10` 压测 **10/10 零串流**。
-- ⚡ **长上下文暴力 Prefill**：`54,624` tokens 冷启动 Prefill **`7,385.9 tok/s`**（`7.40 s` 首字）；Prefix-Cache 命中后 TTFT 骤降至 **`70.3 ms`**（**`105×` 首字提速**）。
-- 🧠 **完整满血功能，零妥协**：原生对齐 **1M (1,048,576) 上下文**、**27 层 BF16 Qwen4-VL 视觉 + 3D MRoPE**、**OpenAI 原生工具调用 SSE**、**防雷霆大思考预算硬保护**。
-- 🛡️ **工业级硬件安全**：全部 **`215 / 215`** 个 `sm_120a` CUDA 核函数实现 **0 字节寄存器溢出 (`SPILLS = 0`)**；25 秒空载功耗仅 **`16.2–17.4 W`**、温度 **`46–47 °C`**、**`0 XID`**，双卡保留 **`3.6 GiB`** 显存安全余量。
+- 🚀 **Blazing Single-Stream Decode**: **`241.6 tok/s`** code editing (`34.5 ms` TTFT), **`211.0 tok/s`** code generation, **`169.7 tok/s`** prose reasoning, and **`149.9 tok/s`** at 64K context — with mathematically lossless Leviathan rejection sampling.
+- 🔥 **True Multi-User Concurrency**: **`558.9 tok/s`** aggregate at `C=8` (`71.2 tok/s/user`), **`412.5 tok/s`** at `C=4` (`104.2 tok/s/user`), and **`C=10`** stress-tested at **10/10 exact with zero cross-slot bleed**.
+- ⚡ **Brute-Force Long-Context Prefill**: **`7,385.9 tok/s`** cold prefill at 64K (`54,624` prompt tokens, `7.40 s` TTFT); Pinned VRAM Prefix-Cache drops warm TTFT to **`70.3 ms`** (**`105×` faster**).
+- 🧠 **Zero Compromises on Capabilities**: Full **1M (`1,048,576`) context**, **27-layer native BF16 Vision + 3D MRoPE** (`0 B` idle VRAM), **native OpenAI Tool Calling SSE**, and **13-parameter Anti-Overthinking Reasoning Guard**.
+- 🛡️ **Industrial-Grade Hardware Safety**: **`215 / 215`** compiled `sm_120a` CUDA kernels verified at **`0` bytes register spill (`SPILLS = 0`)**; 25s idle power stays at **`16.2–17.4 W`**, **`46–47 °C`**, **`0 XID`**, with **`3.6 GiB`** free VRAM headroom across the pair.
 
 ---
 
-## 📊 核心性能实测
+## 📊 Flagship Performance Benchmarks
 
 <div align="center">
 <img src="assets/perf_decode_concurrency.png" alt="MaYun V1.0.0 Decode & Concurrency Scaling" width="100%"/>
@@ -41,99 +45,117 @@
 <img src="assets/perf_prefill_vram.png" alt="MaYun V1.0.0 64K Prefill & VRAM Efficiency" width="100%"/>
 </div>
 
-### 完整稳态性能数据汇总
+### Steady-State Benchmark Summary (`Qwen4-35B-A3B-Heretic-NVFP4 + DFlash2`)
 
-> 所有数据均在下方真实硬件平台（`2× RTX 5060 Ti 16GB` + `Xeon E5-2673 v3` + `128GB DDR3-1600` + `PCIe Gen3 x8`）上开启全功能（1M 上下文 + Vision + Tools + DFlash2 + SmartPrecision + 防过度思考）端到端实测获得。
+> Measured end-to-end on the exact hardware below (`2× RTX 5060 Ti 16GB` + `Xeon E5-2673 v3` + `128GB DDR3-1600` + `PCIe Gen3 x8`) with all production features active (1M context, 27L BF16 Vision, Tools, DFlash2, SmartPrecision, Anti-Overthinking).
 
-| 测试场景 | 并发度 | 输入 / 输出 Tokens | 首字延迟 (TTFT) | Decode / Prefill 速度 | 备注 |
+| Workload | Concurrency | Input / Output Tokens | TTFT | Throughput | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **代码改写 (CopyWin16)** | `C=1` | 短 Prompt / `512` | **`34.5 ms`** | **`241.6 tok/s`** | E2E `238.2 tok/s` |
-| **代码生成 (Code)** | `C=1` | 短 Prompt / `512` | **`57.6 ms`** | **`211.0 tok/s`** | E2E `206.5 tok/s` |
-| **散文与逻辑推理 (Prose)** | `C=1` | 短 Prompt / `512` | **`59.9 ms`** | **`169.7 tok/s`** | E2E `166.7 tok/s` |
-| **2 路并发稳态** | `C=2` | 合计输出 `512` | — | **`318.1 tok/s`** 聚合 | 单流均值 `164.8 tok/s` |
-| **4 路并发稳态** | `C=4` | 合计输出 `1,024` | — | **`412.5 tok/s`** 聚合 | 单流均值 `104.2 tok/s` |
-| **8 路并发稳态** | `C=8` | 合计输出 `2,048` | — | **`558.9 tok/s`** 聚合 | 单流均值 `71.2 tok/s` |
-| **10 路并发隔离压测** | `C=10` | 10 槽位同时推理 | — | **Wall `3.14 s`** | **10/10 精确通过 · 0 串流** |
-| **64K 长文本冷启动** | `C=1` | `54,624` / 长生成 | `7.40 s` | **Prefill `7,385.9 tok/s`** | 随后 Decode **`149.9 tok/s`** |
-| **64K 长文本缓存命中** | `C=1` | `54,604` cached | **`70.3 ms`** | **`105×` 首字提速** | Pinned VRAM Prefix-Cache |
+| **Code Edit (`CopyWin16`)** | `C=1` | Short / `512` | **`34.5 ms`** | **`241.6 tok/s`** decode | E2E `238.2 tok/s` |
+| **Code Generation** | `C=1` | Short / `512` | **`57.6 ms`** | **`211.0 tok/s`** decode | E2E `206.5 tok/s` |
+| **Prose & Reasoning** | `C=1` | Short / `512` | **`59.9 ms`** | **`169.7 tok/s`** decode | E2E `166.7 tok/s` |
+| **2-User Concurrent** | `C=2` | `512` total out | — | **`318.1 tok/s`** agg | `164.8 tok/s` per stream |
+| **4-User Concurrent** | `C=4` | `1,024` total out | — | **`412.5 tok/s`** agg | `104.2 tok/s` per stream |
+| **8-User Concurrent** | `C=8` | `2,048` total out | — | **`558.9 tok/s`** agg | `71.2 tok/s` per stream |
+| **10-User Isolation Stress** | `C=10` | 10 simultaneous slots | — | **Wall `3.14 s`** | **10/10 exact · `bleed=0`** |
+| **64K Cold Prefill** | `C=1` | `54,624` prompt | `7.40 s` | **`7,385.9 tok/s`** prefill | Followed by **`149.9 tok/s`** decode |
+| **64K Warm Prefix-Cache Hit** | `C=1` | `54,604` cached | **`70.3 ms`** | **`105×` faster TTFT** | Pinned VRAM Prefix-Cache |
 
 ---
 
-## 🖥️ 测试硬件与软件配置
+## 🏆 Multi-Model Shootout (Same 2× RTX 5060 Ti Rig)
 
-这套惊人数据并非跑在昂贵的 H200 / PCIe Gen5 服务器上，而是跑在一台**极其亲民的老平台双卡主机**上——证明了纯原生 CUDA 架构优化对 PCIe 瓶颈与显存墙的彻底击穿：
+In addition to our flagship **Qwen4-35B-A3B** engine published in this repository, we also benchmarked two additional uncensored multimodal models using our native MaYun engine family on the **exact same `2× RTX 5060 Ti 16GB` + `Xeon E5` + `128GB DDR3` machine** — including running a massive **220B-A12B (`Hy4.1-Flash`)** model at **`21.96–23.15 tok/s`** with zero disk swap!
 
-| 组件 | 实际配置详情 | 关键说明 |
+<div align="center">
+<img src="assets/multi_model_comparison.png" alt="Multi-Model Shootout on 2x RTX 5060 Ti 16GB" width="100%"/>
+</div>
+
+### Side-by-Side Specs, Speed & 15-Task Hard Arena Matrix
+
+| Dimension | **Qwen4-35B-A3B-Heretic** *(Default Flagship)* | **Muse-1.5-30B-Uncensored** | **Hy4.1-Flash-Unbound-220B** |
+| :--- | :---: | :---: | :---: |
+| **Total / Active Params** | `35B` / `3B` MoE (+ `20.5B` PLE) | `30B` / `~3B` MoE | **`220B` / `11.3B` Text + `0.43B` Vision** (+ `63.5B` Engram) |
+| **Quantization & Placement** | `NVFP4` Dual-GPU `TP=2 + SP2-TBO` + Host PLE | `NVFP4` Dual-GPU `TP=2` Full VRAM | `NKQ-Q4_K_M + IQ4_NL` Dual-GPU `PP=2` + `4,151` Hot-Expert VRAM Cache + `116.8 GiB` mlock AVX2 + GPU-1 `DFly2.1` |
+| **Context Window** | **1M (`1,048,576`)** | **1M (`1,048,576`)** | **1M Architecture** (`131K` active KV, SWA+DSA verified) |
+| **Native Vision (`0 B` Idle VRAM)** | **27L BF16 Qwen4-VL + 3D MRoPE** (`0.10 s` cached) | **50L BF16 ViT-G/14** | **27L BF16 SigLIP2-So400M + 3D MRoPE** (`200 ms`) |
+| **Code Decode** | **`211.0 tok/s`** (Edit **`241.6 tok/s`**) | `162.9 tok/s` | **`21.96 tok/s`** (`DFly2.1` zero-copy GPU-1) |
+| **Prose Decode** | **`169.7 tok/s`** | `53.4 tok/s` | **`13.06 tok/s`** (`0.00 MB` disk fault / `0` Swap) |
+| **Structured / JSON Decode** | **`332.3 tok/s`** | `309.0 tok/s` | **`23.15 tok/s`** (`5.47` avg accept) |
+| **Cold Prefill** | **`7,385.9`** (64K) / **`8,129 tok/s`** (32K) | `5,346` (8K) / `5,109 tok/s` (32K) | `32.1 – 37.7 tok/s` (DDR3-1600 bandwidth bound) |
+| **Dual-GPU Idle VRAM** | `28.1 GiB / 32 GiB` (`3.6 GiB` free) | `~24.0 GiB / 32 GiB` (`~8 GiB` free) | `28.4 GiB / 32 GiB` (`~3.6 GiB` free) |
+| **15-Task Hard Arena (`150` pts)** | **`139.5 / 150`** (**`35.3 s` total** — `2.2×–16×` faster!) | **`140.0 / 150`** (`77.0 s` total — `14/15` full marks) | **`137.5 / 150`** (`~575 s` total — top literary prose) |
+| **Key Strength** | **Best all-rounder & production flagship** (only 100% on 3-bug binary-search audit, fastest long-ctx & vision) | **Strictest IFEval formatting & concise execution** (`C=64` slots) | **Highest literary prose quality & concise CoT** (220B knowledge ceiling on consumer hardware) |
+
+---
+
+## 🖥️ Test Hardware & Software Configuration
+
+These numbers were **not** captured on an H200 or PCIe Gen5 server — they come from an ultra-accessible consumer dual-GPU + vintage Xeon build, proving what bare-metal CUDA engineering can extract from PCIe Gen3 x8:
+
+| Component | Exact Hardware / Software Spec | Engineering Impact |
 | :--- | :--- | :--- |
-| **GPU** | `2 × NVIDIA GeForce RTX 5060 Ti 16GB` | Blackwell `sm_120a` · 总计 32 GB GDDR7 · **无 NVLink** |
-| **PCIe 拓扑** | `PCIe Gen3 x8` (`PHB` 同 Host Bridge 直通) | 单向有效带宽仅 ~6.5 GB/s，靠 FP8 线缆压缩与 TBO 重叠打满 |
-| **CPU** | `1 × Intel Xeon E5-2673 v3 @ 2.40 GHz` | 12 核 24 线程 · 单路 NUMA 0（2014 Haswell-EP 平台） |
-| **主机内存** | `128 GB DDR3 @ 1600 MT/s` (`4 × 32 GB`) | 承载 20.5B FP8 PLE (`19.07 GiB`) + Prefix LRU (`≤12 GiB`) + 视觉锁页缓存 |
-| **操作系统** | `Ubuntu 26.04 LTS` (`Linux 7.0.0-48-generic`) | 内核参数开启 `iommu=pt intel_iommu=on` |
-| **驱动 / CUDA** | `NVIDIA Driver 580.196.11` · `CUDA 13.0.88` | 原生支持 Blackwell `sm_120a` `mxf4nvf4` 与 PDL 硬件指令 |
-| **编译器** | `g++ 15.2.0` + `nvcc 13.0` (`-O3 -std=c++17`) | 零警告编译，`215 / 215` 核函数 `0 spill` |
+| **GPUs** | `2 × NVIDIA GeForce RTX 5060 Ti 16GB` | Blackwell `sm_120a` · `32 GB` total GDDR7 · **No NVLink** |
+| **PCIe Topology** | `PCIe Gen3 x8` (`PHB` shared Host Bridge) | ~6.5 GB/s unidirectional — overcome via FP8-wire compression & TBO |
+| **CPU** | `1 × Intel Xeon E5-2673 v3 @ 2.40 GHz` | 12 Cores / 24 Threads · Single NUMA 0 (2014 Haswell-EP) |
+| **System RAM** | `128 GB DDR3 @ 1600 MT/s` (`4 × 32 GB`) | Hosts 20.5B FP8 PLE (`19.07 GiB`) + Prefix LRU (`≤12 GiB`) + Vision pinned slab |
+| **OS & Kernel** | `Ubuntu 26.04 LTS` (`Linux 7.0.0-48-generic`) | Kernel args: `iommu=pt intel_iommu=on` |
+| **Driver / CUDA** | `NVIDIA Driver 580.196.11` · `CUDA 13.0.88` | Native `sm_120a` `mxf4nvf4` & hardware PDL support |
+| **Compilers** | `g++ 15.2.0` + `nvcc 13.0` (`-O3 -std=c++17`) | Zero-warning build · `215 / 215` kernels at `0` register spills |
 
-### 双卡显存与空载实测快照（25 秒压测静置后）
+### Dual-GPU VRAM & 25-Second Post-Load Idle Audit
 
-| 设备 | 已用显存 | 剩余安全余量 | 温度 | 空载功耗 | XID 硬件错误 |
+| GPU | VRAM Used | Free Headroom | Temp | Idle Power | Live XID Faults |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **GPU 0** (`RTX 5060 Ti 16GB`) | `13,844 MiB` (`84.9%`) | **`2,003 MiB`** | `47 °C` | **`17.44 W`** | **`0`** |
 | **GPU 1** (`RTX 5060 Ti 16GB`) | `14,272 MiB` (`87.5%`) | **`1,577 MiB`** | `46 °C` | **`16.19 W`** | **`0`** |
 
 ---
 
-## 🧪 完整部署配方 (Recipe)
+## 🧪 Complete Deployment Recipe
 
-### 1. 模型权重配方（推荐组合）
+### 1. Recommended Model Weights
 
-| 角色 | 推荐 HuggingFace 仓库 | 磁盘体积 | 显存 / 内存落位 |
+| Role | HuggingFace Repository | Disk Size | Memory Placement |
 | :--- | :--- | :---: | :--- |
-| **主力无审查多模态模型** | [`yanauto/Qwen4-35B-A3B-Heretic-NVFP4`](https://huggingface.co/yanauto/Qwen4-35B-A3B-Heretic-NVFP4) | `44 GiB` (11 shards) | MoE + Dense + 288K FP8-KV 在双卡显存；20.5B PLE (`19.07 GiB`) 与词嵌入在 Host RAM |
-| **并行扩散投机草稿器** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `754 MiB` (1 shard) | GPU 1 常驻约 **`250 MiB`**（引擎加载时自动在线转为 FP8 + CUDA Graph） |
+| **Main Uncensored Multimodal Model** | [`yanauto/Qwen4-35B-A3B-Heretic-NVFP4`](https://huggingface.co/yanauto/Qwen4-35B-A3B-Heretic-NVFP4) | `44 GiB` (11 shards) | MoE + Dense + 288K FP8-KV in Dual VRAM; 20.5B PLE (`19.07 GiB`) & Embed in Host RAM |
+| **Parallel Diffusion Drafter** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `754 MiB` (1 shard) | ~`250 MiB` FP8 + CUDA-Graphed on GPU 1 |
 
 ```bash
-# 下载主力模型与 DFlash2 草稿器（示例路径 /opt/models）
 pip install -U "huggingface_hub[cli]"
 huggingface-cli download yanauto/Qwen4-35B-A3B-Heretic-NVFP4 --local-dir /opt/models/qwen4-35b-a3b-heretic-nvfp4
 huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2       --local-dir /opt/models/qwen4-35b-a3b-dflash2
 ```
 
-### 2. 系统与 PCIe 底层调优配方（强烈推荐）
+### 2. Safe PCIe & Linux Host Tuning (Recommended for PCIe Gen3 x8)
 
-在 `PCIe Gen3 x8` 无 NVLink 环境下，以下安全调优可显著降低 UVA 通信延迟并提升大块 DMA 吞吐：
-
-1. **GRUB 内核参数**（`/etc/default/grub` 中追加并 `update-grub` 后重启）：
-   ```text
-   iommu=pt intel_iommu=on
-   ```
-2. **执行一键安全硬件调优脚本**（详见 [`scripts/hw-tune.sh`](scripts/hw-tune.sh)）：
+1. Add `iommu=pt intel_iommu=on` to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, run `sudo update-grub`, and reboot.
+2. Apply [`scripts/hw-tune.sh`](scripts/hw-tune.sh):
    ```bash
    sudo bash scripts/hw-tune.sh
    ```
-   - 开启驱动持久模式 `nvidia-smi -pm 1`
-   - 仅在 `iommu=pt` 生效时关闭 GPU 上游桥 PCIe ACS
-   - 提升 GPU PCIe `MaxReadReq` 至 **`4096 B`**
-   - 关闭 CPU 深度 C-States，消除 UVA Spin-Barrier 唤醒抖动
-   - 设置 `vm.swappiness=1`、`vm.vfs_cache_pressure=50`、`kernel.numa_balancing=0`
-   - 锁频窗口 `2100..3090 MHz`（首字零爬坡延迟，同时空载自动维持 `15–17 W` P3 低功耗）
+   - Enables persistence mode (`nvidia-smi -pm 1`) and raises GPU PCIe `MaxReadReq` to **`4096 B`**
+   - Disables PCIe ACS on parent bridges strictly when `iommu=pt` is active
+   - Disables deep CPU C-states to eliminate UVA spin-barrier wake latency
+   - Sets `vm.swappiness=1`, `vm.vfs_cache_pressure=50`, `kernel.numa_balancing=0`
+   - Configures GPU boost window `2100..3090 MHz` (instant TTFT while idling at `15–17 W` P3)
 
-### 3. 一键编译与 `sm_120a` 零溢出审计
+### 3. Build & Verify Zero-Spill `sm_120a` Kernels
 
 ```bash
 git clone https://github.com/ZackO2o/MaYun-5060Ti.git
 cd MaYun-5060Ti
 
-# 并行编译（输出 build/mayun-5060ti）
+# Parallel build -> build/mayun-5060ti
 bash build.sh
 
-# 可选：执行全量 PTXAS sm_120a 寄存器溢出审计（验证 215/215 核函数 0 spill）
+# Optional: full PTXAS register-spill audit (verifies 215/215 kernels at 0 spills)
 bash build.sh ptxas
 ```
 
-### 4. 启动引擎（单行命令 & Systemd 生产配方）
+### 4. Launch Command & Environment Variables
 
 ```bash
-# 快速启动（默认自动加载 /opt/models/qwen4-35b-a3b-dflash2）
 ./build/mayun-5060ti \
   --model /opt/models/qwen4-35b-a3b-heretic-nvfp4 \
   --model-id MaYun-Qwen4-35B-A3B-Uncensored \
@@ -143,18 +165,16 @@ bash build.sh ptxas
   --max-ctx 1048576
 ```
 
-#### 常用环境变量配方
-
-| 环境变量 | 默认值 | 说明 |
+| Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| `MAYUN_DFLASH_DIR` | `/opt/models/qwen4-35b-a3b-dflash2` | DFlash2 投机草稿器权重路径 |
-| `MAYUN_API_KEY` | 空（免鉴权） | 设置后启用 `Authorization: Bearer <KEY>` 鉴权 |
-| `MAYUN_DFLASH_STATS` | `0` | 设为 `1` 时打印每轮投机接受率与耗时明细 |
-| `MAYUN_ADAPTIVE_K` | `1` | 开启 Survival-K 动态验证步长 (`M=3/5/8`) + `CopyWin16` |
-| `MAYUN_DISABLE_DFLASH` | `0` | 设为 `1` 可关闭 DFlash2 回退纯自回归对比 |
+| `MAYUN_DFLASH_DIR` | `/opt/models/qwen4-35b-a3b-dflash2` | Path to DFlash2 speculative drafter weights |
+| `MAYUN_API_KEY` | *(empty — open)* | Enables `Authorization: Bearer <KEY>` auth when set |
+| `MAYUN_DFLASH_STATS` | `0` | Set `1` to log per-round speculation acceptance & latency |
+| `MAYUN_ADAPTIVE_K` | `1` | Survival-Probability dynamic verify-K (`M=3/5/8`) + `CopyWin16` |
+| `MAYUN_DISABLE_DFLASH` | `0` | Set `1` to disable DFlash2 for autoregressive baselines |
 
 <details>
-<summary><b>展开查看 Systemd 生产服务模板（<code>/etc/systemd/system/mayun-5060ti.service</code>）</b></summary>
+<summary><b>Click to expand Systemd Production Unit Template (<code>/etc/systemd/system/mayun-5060ti.service</code>)</b></summary>
 
 ```ini
 [Unit]
@@ -183,60 +203,55 @@ WantedBy=multi-user.target
 
 ---
 
-## 🏗️ 引擎架构与核心技术
+## 🏗️ Engine Architecture & Core Innovations
 
 <div align="center">
 <img src="assets/architecture.png" alt="MaYun V1.0.0 Engine Architecture" width="100%"/>
 </div>
 
-### 八大核心自研黑科技
-
-1. **SP2 + TP2-TBO 零排水双微批流水线**：将长文本 Prefill 拆为双微批，利用 Per-Row FP8 线缆压缩将 PCIe 通信量砍半，并把全双工 DMA 通信 100% 掩盖在另一微批的计算背后，在 `PCIe Gen3 x8` 上跑出 **`7,385.9 tok/s`**。
-2. **MoE-TETRIS-L2 原生 `sm_120a` NVFP4 分组矩阵乘**：4 级动态 Tile 排布 + `TM=64` 2-Stage `cp.async` 驻留 L2 缓存 + 原地 NVFP4 写回，配合小批（`M=2..8`）Zero-Gather 转置 MMA 与 Blackwell PDL 发射，全部 `215/215` 核函数零寄存器溢出。
-3. **SmartPrecision 无损精度保护**：对数值敏感的首尾关键层（`L0 / L1 / L38 / L39`）启用 W4A16 BF16 激活保护，中间层采用高精度硬件 FP8/NVFP4，兼顾满血速度与零降智精度。
-4. **All-Slot Batched DFlash2 + CopyWin16 投机解码**：单流与多并发（`S=1..8`）全面接入 CUDA-Graphed DFlash2 扩散草稿器 + CPU `<5 µs` Dual-SAM / CopyWin16 滚动匹配 + Ping-Pong SSM 零拷贝回滚，辅以数学无损 Leviathan 拒绝采样（支持 `topk=64`）。
-5. **Certified 2-Stage Q2+BF16 词表投影**：248K 超大词表采用 2-Bit 粗筛 + Cauchy-Schwarz 误差上界数学证书 + BF16 精确重打分，相比全量 BF16 LM-Head 提速数倍且保持 Top-K 精确一致。
-6. **20.5B Host-PLE & 27L BF16 视觉零空载显存卸载**：20.5B N-Gram PLE 表常驻主机内存（`19.07 GiB`），16 线程异步预取完全隐藏延迟；27 层原生 BF16 视觉编码器通过 `851.8 MiB` 锁页主机块按需流式加载，空载显存占用 **`0 B`**，并支持完整 3D MRoPE。
-7. **工业级防过度思考与思考预算保护**：全面兼容 `reasoning_effort`（`off/none/low/medium/high/xhigh`）、`max_thinking_tokens`、`thinking_budget`、`thinking`、`chat_template_kwargs.thinking` 等 13 种主流参数形态；内置安全闭合序列、防二次重启思考保护、紧预算保底输出与 3-gram 软循环熔断。
-8. **5 级内存压力监控与 Pinned VRAM Prefix-Cache**：实时监控宿主可用内存与 VRAM 轨迹，支持双向多模态图像戳校验防前缀误命中，并在内存紧张时按 LRU 自动温和回收 Prefix Slab，杜绝 OOM。
+1. **SP2 + TP2-TBO Zero-Drain Micro-Batch Overlap**: Splits prefill into dual micro-batches, compresses cross-GPU wire transfers with per-row FP8 (halving PCIe traffic), and hides full-duplex DMA 100% behind compute — hitting **`7,385.9 tok/s`** over `PCIe Gen3 x8`.
+2. **MoE-TETRIS-L2 Native `sm_120a` W4A4 Grouped GEMM**: 4-tier tile builder + `TM=64` 2-stage `cp.async` L2-resident kernels + in-place NVFP4 writeback, paired with small-M Zero-Gather Transposed-MMA and Blackwell PDL — **`215/215` kernels with `0` register spills**.
+3. **SmartPrecision Accuracy Guard**: Protects numerically sensitive boundary layers (`L0 / L1 / L38 / L39`) with W4A16 BF16 activations while running interior layers at peak Blackwell FP8/NVFP4 throughput.
+4. **All-Slot Batched DFlash2 + CopyWin16 Speculation**: CUDA-Graphed DFlash2 parallel diffusion drafting for both single-stream and batched (`S=1..8`) decode + `<5 µs` zero-VRAM CPU Dual-SAM/CopyWin16 + Ping-Pong SSM zero-copy rollback + mathematically lossless Leviathan verification (`topk=64`).
+5. **Certified 2-Stage Q2+BF16 LM-Head**: Screens the 248K vocabulary in 2-bit with a Cauchy-Schwarz mathematical error certificate followed by exact BF16 rescoring.
+6. **Zero-VRAM-Idle 20.5B Host-PLE & 27L BF16 Vision**: Keeps the 20.5B FP8 N-Gram PLE table (`19.07 GiB`) in Host RAM with 16-thread overlapped prefetch; streams the 27-layer BF16 Vision encoder from an `851.8 MiB` pinned host slab (`0 B` idle VRAM) with full 3D MRoPE.
+7. **Production Anti-Overthinking & Reasoning Budget Guard**: Compatible with 13 parameter styles (`reasoning_effort`, `max_thinking_tokens`, `thinking_budget`, `thinking`, `chat_template_kwargs.thinking`, etc.), featuring safe hard-close sequences, duplicate `</think>` restart prevention, tight-budget answer preservation, and 3-gram soft-loop circuit breaking.
+8. **5-State Memory PressureMonitor & Pinned VRAM Prefix-Cache**: Tracks host available memory and bidirectional multimodal image stamps to prevent false prefix hits and proactively evict prefix slabs before OOM.
 
 ---
 
-## ✅ 生产质量与边界验收总览
+## ✅ Production Quality & Edge-Case Verification (`8 / 8 PASS`)
 
-| 验收项 | 结果 | 实测细节 |
+| Verification Test | Status | Measured Result |
 | :--- | :---: | :--- |
-| **强制工具调用 SSE (`tool_calls`)** | ✅ PASS | 严格输出结构化 `tool_calls` + `completion_tokens_details`（`0.47 s`） |
-| **关闭思考极速直答 (`reasoning_effort=off`)** | ✅ PASS | 无多余思维链，精确返回（`0.04 s`） |
-| **极紧预算强制收尾 (`max_tokens=48`)** | ✅ PASS | 触发安全 `</think>` 闭合后保留正文预算，零截断乱码 |
-| **多模态视觉 + 3D MRoPE + 强制收尾** | ✅ PASS | 精确识别图像色彩/内容并正确走完 Batch-Bridge（`2.59 s`） |
-| **复杂长 SVG 推理压测（Pelican & Cat-Bike `high @8192`）** | ✅ PASS | 均在 `24.2–25.5 s` 内 `finish_reason=stop`，输出 `6,021–9,817 ch` 合法 XML，无复读重启 |
-| **混合并发隔离（`C=4` 混合思考/关闭 + `C=10` 满载）** | ✅ PASS | `100%` 精确隔离，零跨槽位串流（`bleed=0`），`loop_breaks=0` |
-| **PTXAS `sm_120a` 零溢出 + 25s 空载安全** | ✅ PASS | `215/215` 核函数 `SPILLS=0`，空载 `16.2–17.4 W` / `46–47 °C` / `0 XID` |
+| **Forced Tool-Call SSE (`tool_calls`)** | ✅ PASS | Valid structured `tool_calls` + `completion_tokens_details` (`0.47 s`) |
+| **Thinking Disabled (`reasoning_effort=off`)** | ✅ PASS | Clean direct response, zero leaked `<think>` (`0.04 s`) |
+| **Tight-Budget Forced-Close (`max_tokens=48`)** | ✅ PASS | Preserves `</think>` closure & visible answer with zero garbling |
+| **Vision + 3D MRoPE + Forced-Close Batch-Bridge** | ✅ PASS | Accurate image description & clean forced-close (`2.59 s`) |
+| **Complex SVG Stress (`Pelican` & `Cat-Bike` `high @8192`)** | ✅ PASS | Both `finish_reason=stop` in `24.2–25.5 s`, `6,021–9,817 ch` valid XML, `0` restarts |
+| **Mixed Concurrency (`C=4` mixed + `C=10` full stress)** | ✅ PASS | `100%` isolated, `bleed=0`, `loop_breaks=0` |
+| **PTXAS `sm_120a` & 25s Idle Hardware Safety** | ✅ PASS | `215/215` `SPILLS=0`, `16.2–17.4 W`, `46–47 °C`, `0 XID` |
 
 ---
 
-## 🔌 OpenAI 兼容 API 快速上手
+## 🔌 OpenAI-Compatible API Quick Start
 
-### 1. 基础对话与思考预算控制
-
+### Chat & Reasoning Budget Control
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "MaYun-Qwen4-35B-A3B-Uncensored",
-    "messages": [{"role": "user", "content": "用 C++20 写一个无锁环形队列"}],
+    "messages": [{"role": "user", "content": "Write a lock-free SPSC ring buffer in C++20"}],
     "reasoning_effort": "medium",
     "max_tokens": 2048,
     "stream": true
   }'
 ```
+- Instant no-think mode: `"reasoning_effort": "off"` or `"thinking": false`.
+- Explicit reasoning cap: `"max_thinking_tokens": 1024` or `"thinking_budget": 1024`.
 
-- 极速关闭思考：传入 `"reasoning_effort": "off"` 或 `"thinking": false`。
-- 精确限制思考 token 上限：传入 `"max_thinking_tokens": 1024` 或 `"thinking_budget": 1024`。
-
-### 2. 多模态视觉识别（Base64 / Image URL）
-
+### Multimodal Vision Input (Base64 / Image URL)
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -245,7 +260,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "messages": [{
       "role": "user",
       "content": [
-        {"type": "text", "text": "详细描述这张图片的内容"},
+        {"type": "text", "text": "Describe every detail in this image."},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,<YOUR_BASE64>"}}
       ]
     }],
@@ -253,54 +268,32 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-### 3. 服务健康与运行指标观测
-
+### Live Health & Pressure Telemetry
 ```bash
 curl http://127.0.0.1:8000/health
 ```
 
-返回字段包含引擎状态、当前内存压力等级（`Normal` / `Elevated` / `High` / `Critical`）、宿主可用内存、累计请求数、强制闭合次数与循环熔断统计。
-
 ---
 
-## 📁 项目目录结构
+## 📁 Project Structure
 
 ```text
 MaYun-5060Ti/
-├── README.md                     # 项目说明、实测数据与完整部署配方
-├── LICENSE                       # MIT 开源协议
-├── build.sh                      # 一键并行编译与 PTXAS sm_120a 零溢出审计脚本
+├── README.md                     # English documentation (Default)
+├── README.zh-CN.md               # Simplified Chinese documentation
+├── README.ja.md                  # Japanese documentation
+├── README.ko.md                  # Korean documentation
+├── LICENSE                       # MIT License
+├── build.sh                      # Parallel build + PTXAS sm_120a zero-spill audit
 ├── scripts/
-│   └── hw-tune.sh                # PCIe Gen3 x8 / MaxReadReq / C-State 安全调优脚本
-├── assets/                       # 高清实测性能图表与系统架构图
-│   ├── hero_banner.png
-│   ├── perf_decode_concurrency.png
-│   ├── perf_prefill_vram.png
-│   └── architecture.png
-├── include/                      # 原生 C++17 / CUDA 核心头文件
-│   ├── mayun_safetensors.h       # 零拷贝 mmap Safetensors 读取器
-│   ├── mayun_tokenizer.h         # 原生 C++20 BPE 分词器头文件
-│   ├── qwen4_dflash2.h           # All-Slot Batched DFlash2 扩散草稿器
-│   ├── qwen4_engine.h            # TP=2 + SP2-TBO 推理引擎与前缀缓存接口
-│   ├── qwen4_kernels.cuh         # Blackwell CUDA 核函数启动声明
-│   ├── qwen4_pdl.cuh             # sm_120a 硬件 PDL 与 L2 缓存策略原语
-│   ├── qwen4_protocol.h          # OpenAI 协议、思考预算状态机与工具调用解析
-│   ├── qwen4_types.h             # NVFP4/FP8/Q2 数据结构、Dual-SAM 与 Leviathan 采样
-│   └── qwen4_vision.h            # 27 层原生 BF16 Qwen4-VL 视觉编码器头文件
-└── src/                          # 原生 C++17 / CUDA 核心实现
-    ├── qwen4_blackwell_ops.cu    # sm_120a W4A4 MoE-TETRIS-L2 / 融合 HC / FP8 算子
-    ├── qwen4_dflash2.cu          # CUDA-Graphed DFlash2 并行扩散草稿核函数
-    ├── qwen4_engine.cpp          # 双卡引擎编排、TBO 流水线与 1M 上下文管理
-    ├── qwen4_kernels.cu          # GDN / QSA / Split-KV / Certified Q2-LM / UVA 核函数
-    ├── qwen4_main.cpp            # CLI 入口
-    ├── qwen4_server.cpp          # 高并发 HTTP/SSE 服务、动态合批与压力监控
-    ├── qwen4_vision.cu           # 27 层 BF16 视觉编码与 3D MRoPE 拼接
-    ├── safetensors.cpp           # Safetensors 解析实现
-    └── tokenizer.cpp             # 原生 BPE 分词实现
+│   └── hw-tune.sh                # Safe PCIe Gen3 x8 / MaxReadReq / C-State tuning script
+├── assets/                       # 2x Retina English charts (+ assets/zh/ Chinese charts)
+├── include/                      # 100% Original C++17 / CUDA headers (9 files)
+└── src/                          # 100% Original C++17 / CUDA implementation (9 files)
 ```
 
 ---
 
 ## 📄 License
 
-本项目基于 [MIT License](LICENSE) 开源。模型权重归各自上游社区作者与协议所有，请遵守对应模型许可协议。
+Released under the [MIT License](LICENSE). Upstream model weights remain subject to their respective licenses.
