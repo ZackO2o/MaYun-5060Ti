@@ -1,0 +1,29 @@
+# Build outputs
+build/
+*.o
+*.so
+*.a
+*.ptx
+*.cubin
+*.out
+
+# Model weights & caches
+models/
+*.safetensors
+*.gguf
+*.bin
+
+# Secrets, tokens & local environment
+githubtoken.txt
+*.token
+*.key
+*.pem
+.env
+.env.*
+
+# Logs & temp files
+*.log
+*.tmp
+__pycache__/
+.DS_Store
+Thumbs.db
