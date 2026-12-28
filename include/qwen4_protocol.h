@@ -262,7 +262,8 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
     const std::string& reasoning_effort,
     const std::string& forced_tool_name,
     const std::string& response_format_schema,
-    bool tool_required = false
+    bool tool_required = false,
+    int max_tokens_hint = 0
 ) {
     std::string sys_text;
     for (const auto& m : messages) {
@@ -291,7 +292,10 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
     } else if (reasoning_effort == "high") {
         r_instr = "Reasoning effort is set to high. Think carefully and verify calculations and facts, then give a concise, accurate final answer. If a request requires unavailable live/external data or cannot be verified, state that clearly rather than guessing or fabricating.";
     } else if (reasoning_effort == "xhigh") {
-        r_instr = "Reasoning effort is set to xhigh. Think thoroughly, verify key steps and assumptions, and give an accurate final answer without fabricating unverified information.";
+        r_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, and prioritize correctness, consistency, and clarity without fabricating unverified facts.";
+    }
+    if (!r_instr.empty() && max_tokens_hint > 0 && max_tokens_hint <= 512) {
+        r_instr += " Because the response token limit is tight, keep your final answer brief and directly to the point (under 150 words).";
     }
 
     std::vector<PromptSpan> spans;
@@ -329,7 +333,8 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
     } else {
         static const char* kNoToolsBoundary =
             "No external tools, shell, web search, or file access are available in this session. "
-            "Never emit tool-call markup or fabricate tool outputs; if live or external access is needed, clearly state you do not have access.";
+            "Never emit tool-call markup, simulate web searches or command outputs, or fabricate live data; "
+            "if live or external access is needed, explicitly state you do not have access.";
         q4_push_span(spans, "<|im_start|>", true);
         q4_push_span(spans, "system\n", false);
         if (!r_instr.empty()) {
@@ -562,9 +567,16 @@ inline ParsedQwen4Output parse_qwen4_output(
         text = "<tool_call>\n<function=" + forced_tool_name + ">\n" + text;
     } else if (started_in_think) {
         size_t te = text.find("</think>");
+        size_t te_len = 8;
+        if (te == std::string::npos) {
+            size_t tn = text.find("</noop>");
+            size_t tt = text.find("</thought>");
+            if (tn != std::string::npos && (tt == std::string::npos || tn < tt)) { te = tn; te_len = 7; }
+            else if (tt != std::string::npos) { te = tt; te_len = 10; }
+        }
         if (te != std::string::npos) {
             res.reasoning = text.substr(0, te);
-            text = text.substr(te + 8);
+            text = text.substr(te + te_len);
             while (!text.empty() && (text.front() == '\n' || text.front() == '\r')) text.erase(0, 1);
         } else if (!tools.empty()) {
             size_t tc_in = text.find("<tool_call>");

@@ -96,6 +96,7 @@ struct InferRequest {
     std::string reasoning_effort = "none";
     int thinking_budget = 0; // 0 = auto anti-overthinking safety net; >0 = explicit user budget
     std::string response_format_type; // "", "json_object", "json_schema"
+    bool wants_large_output = false;  // e.g. SVG generation needing >=3,300 output tokens inside 4096 budget
 
     std::vector<ToolDef> tools;
     std::string forced_tool_name;
@@ -662,9 +663,10 @@ private:
                 err = std::string(k) + " exceeds maximum context length (" + std::to_string(max_ctx_) + ")";
                 return false;
             }
-            mt = (int)v->num;
-            explicit_mt = true;
-            break;
+            if (!explicit_mt) {
+                mt = (int)v->num;
+                explicit_mt = true;
+            }
         }
         req->max_tokens = mt;
         req->temperature = std::max(0.0f, (float)first_num({"temperature"}, 0.0));
@@ -983,7 +985,15 @@ private:
             if (!(rm.role == "user" && rm.content.empty() && rm.pieces.empty() && !extra_tools.empty())) msgs.push_back(std::move(rm));
         }
 
-        auto prompt_spans = build_qwen4_prompt_spans(msgs, req->tools, req->reasoning_effort, req->forced_tool_name, rf_schema, req->tool_required);
+        for (auto it = msgs.rbegin(); it != msgs.rend(); ++it) {
+            if (it->role == "user") {
+                std::string low = it->content;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+                if (low.find("svg") != std::string::npos) req->wants_large_output = true;
+                break;
+            }
+        }
+        auto prompt_spans = build_qwen4_prompt_spans(msgs, req->tools, req->reasoning_effort, req->forced_tool_name, rf_schema, req->tool_required, req->max_tokens);
         req->started_in_think = (req->forced_tool_name.empty() && req->reasoning_effort != "none");
 
         int32_t vis_start_id = tok_->special_id("<|vision_start|>"); if (vis_start_id < 0) vis_start_id = 248053;
@@ -1522,10 +1532,17 @@ private:
                         progress = false;
                         if (st_mode == S_THINK) {
                             size_t te = pend.find("</think>");
+                            size_t te_len = 8;
+                            if (te == std::string::npos) {
+                                size_t tn = pend.find("</noop>");
+                                size_t tt = pend.find("</thought>");
+                                if (tn != std::string::npos && (tt == std::string::npos || tn < tt)) { te = tn; te_len = 7; }
+                                else if (tt != std::string::npos) { te = tt; te_len = 10; }
+                            }
                             size_t tc_in = (!req->tools.empty()) ? pend.find("<tool_call>") : std::string::npos;
                             if (te != std::string::npos && (tc_in == std::string::npos || te < tc_in)) {
                                 std::string rpart = pend.substr(0, te);
-                                pend.erase(0, te + 8);
+                                pend.erase(0, te + te_len);
                                 size_t vn = valid_utf8_prefix_len(rpart);
                                 if (vn > 0 && !emit_delta(true, rpart.substr(0, vn))) { conn_ok = false; break; }
                                 st_mode = S_TEXT;
@@ -1539,7 +1556,7 @@ private:
                                 if (vn > 0 && !emit_delta(true, rpart.substr(0, vn))) { conn_ok = false; break; }
                                 st_mode = S_TOOLBUF;
                             } else {
-                                size_t hold_len = (!req->tools.empty()) ? 11 : 8;
+                                size_t hold_len = (!req->tools.empty()) ? 11 : 10;
                                 size_t vn = valid_utf8_prefix_len(pend);
                                 size_t el = done ? vn : (vn > hold_len ? valid_utf8_prefix_len(pend.substr(0, vn - hold_len)) : 0);
                                 if (el > 0) {
@@ -1770,8 +1787,12 @@ private:
         std::vector<int32_t> close_think_seq = tok_->encode(
             "\n\nI have enough reasoning; I will now give a concise, accurate final answer.\n</think>\n\n", true
         );
+        std::vector<int32_t> compact_close_think_seq = tok_->encode(
+            "\n\nDone thinking. Concise, honest final answer:\n</think>\n\n", true
+        );
         std::vector<int32_t> short_close_think_seq = tok_->encode("\n</think>\n\n", true);
         if (close_think_seq.empty() && think_end_id >= 0) close_think_seq.push_back(think_end_id);
+        if (compact_close_think_seq.empty()) compact_close_think_seq = short_close_think_seq;
         if (short_close_think_seq.empty() && think_end_id >= 0) short_close_think_seq.push_back(think_end_id);
         // Dynamic 18-block contiguous GDDR7 Hot FP8 KV pool: 18 x 16,384 = 294,912 tokens (288K -> full 256K+32K in GDDR7!)
         static constexpr int N_KV_BLKS = 18;
@@ -1944,6 +1965,8 @@ private:
                 int rem_kv   = a.kv_cap - a.pos - 4;
                 if (a.req->max_tokens > 600 && rem_toks > (int)close_think_seq.size() + 32 && rem_kv > (int)close_think_seq.size() + 4) {
                     a.force_queue = close_think_seq;
+                } else if (rem_toks > (int)compact_close_think_seq.size() + 10 && rem_kv > (int)compact_close_think_seq.size() + 4) {
+                    a.force_queue = compact_close_think_seq;
                 } else {
                     a.force_queue = short_close_think_seq;
                 }
@@ -2225,25 +2248,28 @@ private:
                                     const std::string& reff = pj.req->reasoning_effort;
                                     int effort_cap = cap_think_med;
                                     if (reff == "low") { effort_cap = cap_think_low; aj.doubt_limit = 5; }
-                                    else if (reff == "high") { effort_cap = cap_think_high; aj.doubt_limit = 9; }
-                                    else if (reff == "xhigh") { effort_cap = cap_think_xhigh; aj.doubt_limit = 12; }
+                                    else if (reff == "high") { effort_cap = cap_think_high; aj.doubt_limit = 7; }
+                                    else if (reff == "xhigh") { effort_cap = cap_think_xhigh; aj.doubt_limit = 10; }
                                     else { effort_cap = cap_think_med; aj.doubt_limit = 5; }
                                     int mt_budget = pj.req->max_tokens;
                                     if (mt_budget <= 600) {
-                                        // Tight budgets (e.g. 400): cap thinking <= 20% + 3-tok close -> leaves ~315 tokens for complete non-truncated answer!
+                                        // Tight budgets (e.g. 400): cap thinking <= 20% + compact 10-tok bridge -> ~305 clean answer tokens!
                                         aj.think_budget = std::min(effort_cap, std::max(24, (mt_budget * 20) / 100));
                                         aj.doubt_limit = std::min(aj.doubt_limit, 3);
                                     } else if (mt_budget <= 1536) {
-                                        // Medium budgets (e.g. 1024): cap thinking <= 40% so ~600+ tokens remain for the final answer!
+                                        // Medium budgets (e.g. 1024): cap thinking <= 40% -> ~600 clean answer tokens!
                                         aj.think_budget = std::min(effort_cap, (mt_budget * 40) / 100);
                                         aj.doubt_limit = std::min(aj.doubt_limit, 5);
                                     } else if (mt_budget <= 4096) {
-                                        // Default 4096 budget (e.g. SVG / Collatz): leave >= 3000+ tokens for rich structured output!
-                                        int cap_4k = (reff == "low") ? 384 : ((reff == "high") ? 1024 : ((reff == "xhigh") ? 1536 : 512));
-                                        aj.think_budget = std::min(effort_cap, std::min(cap_4k, mt_budget - 1024));
+                                        // 4096 budget: preserve >=3,300 output tokens for SVG generation; give full 2048 think to high math/Collatz!
+                                        int cap_4k = pj.req->wants_large_output
+                                            ? ((reff == "low") ? 384 : ((reff == "high" || reff == "xhigh") ? 768 : 512))
+                                            : ((reff == "low") ? 512 : ((reff == "high") ? 2048 : ((reff == "xhigh") ? 2560 : 768)));
+                                        aj.think_budget = std::min(cap_4k, mt_budget - 1024);
                                     } else {
+                                        int eff_hi = (reff == "high") ? std::max(effort_cap, 2048) : effort_cap;
                                         int rsv = std::clamp(mt_budget / 5, 256, 1024);
-                                        aj.think_budget = std::min(effort_cap, std::max(32, mt_budget - rsv));
+                                        aj.think_budget = std::min(eff_hi, std::max(32, mt_budget - rsv));
                                     }
                                 }
                                 update_think_guard(aj, first, aj.full_seq.size());
