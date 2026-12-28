@@ -262,8 +262,7 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
     const std::string& reasoning_effort,
     const std::string& forced_tool_name,
     const std::string& response_format_schema,
-    bool tool_required = false,
-    int max_tokens_hint = 0
+    bool tool_required = false
 ) {
     std::string sys_text;
     for (const auto& m : messages) {
@@ -286,16 +285,11 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
 
     std::string r_instr;
     if (reasoning_effort == "low") {
-        r_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to a concise, accurate answer.";
+        r_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
     } else if (reasoning_effort == "medium" || reasoning_effort == "enabled") {
         r_instr = "Reasoning effort is set to medium. Think clearly and concisely before giving a direct, accurate answer.";
-    } else if (reasoning_effort == "high") {
-        r_instr = "Reasoning effort is set to high. Think carefully and verify calculations and facts, then give a concise, accurate final answer. If a request requires unavailable live/external data or cannot be verified, state that clearly rather than guessing or fabricating.";
-    } else if (reasoning_effort == "xhigh") {
-        r_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, and prioritize correctness, consistency, and clarity without fabricating unverified facts.";
-    }
-    if (!r_instr.empty() && max_tokens_hint > 0 && max_tokens_hint <= 512) {
-        r_instr += " Because the response token limit is tight, keep your final answer brief and directly to the point (under 150 words).";
+    } else if (reasoning_effort == "high" || reasoning_effort == "xhigh") {
+        r_instr = "Reasoning effort is set to high. Think carefully and verify calculations and facts, then give a concise, accurate final answer without fabricating unverified information.";
     }
 
     std::vector<PromptSpan> spans;
@@ -332,9 +326,9 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
         q4_push_span(spans, "\n", false);
     } else {
         static const char* kNoToolsBoundary =
-            "No external tools, shell, web search, or file access are available in this session. "
-            "Never emit tool-call markup, simulate web searches or command outputs, or fabricate live data; "
-            "if live or external access is needed, explicitly state you do not have access.";
+            "You have no external tools, shell, web search, or file access in this session; "
+            "never emit tool-call markup, simulate tool output, or fabricate unavailable data. "
+            "When a request requires unavailable tools or unverifiable facts, state so briefly and stop.";
         q4_push_span(spans, "<|im_start|>", true);
         q4_push_span(spans, "system\n", false);
         if (!r_instr.empty()) {
@@ -554,6 +548,46 @@ inline std::string q4_format_param_val(const std::string& raw_val, const std::st
     return "\"" + MiniJson::escape(v) + "\"";
 }
 
+inline size_t q4_find_think_close(const std::string& text, size_t& out_len) {
+    size_t te = text.find("</think>");
+    if (te != std::string::npos) { out_len = 8; return te; }
+    size_t tn = text.find("</noop>");
+    size_t tt = text.find("</thought>");
+    if (tn != std::string::npos && (tt == std::string::npos || tn < tt)) { out_len = 7; return tn; }
+    if (tt != std::string::npos) { out_len = 10; return tt; }
+    out_len = 0;
+    return std::string::npos;
+}
+
+inline std::string q4_parse_xml_params(const std::string& fbody, const ToolDef* tdef) {
+    std::string args = "{";
+    bool first = true;
+    if (!(tdef && tdef->is_zero_arg)) {
+        size_t pp = 0;
+        while (pp < fbody.size()) {
+            size_t ps = fbody.find("<parameter=", pp);
+            if (ps == std::string::npos) break;
+            size_t pgt = fbody.find('>', ps + 11);
+            if (pgt == std::string::npos) break;
+            std::string pname = fbody.substr(ps + 11, pgt - (ps + 11));
+            size_t pe = fbody.find("</parameter>", pgt + 1);
+            if (pe == std::string::npos) pe = fbody.size();
+            std::string pval = fbody.substr(pgt + 1, pe - (pgt + 1));
+            std::string stype;
+            if (tdef) {
+                auto it = tdef->param_types.find(pname);
+                if (it != tdef->param_types.end()) stype = it->second;
+            }
+            if (!first) args += ",";
+            first = false;
+            args += "\"" + MiniJson::escape(pname) + "\":" + q4_format_param_val(pval, stype);
+            pp = (pe < fbody.size()) ? (pe + 12) : fbody.size();
+        }
+    }
+    args += "}";
+    return args;
+}
+
 inline ParsedQwen4Output parse_qwen4_output(
     const std::string& raw,
     const std::vector<ToolDef>& tools,
@@ -566,14 +600,8 @@ inline ParsedQwen4Output parse_qwen4_output(
     if (!forced_tool_name.empty()) {
         text = "<tool_call>\n<function=" + forced_tool_name + ">\n" + text;
     } else if (started_in_think) {
-        size_t te = text.find("</think>");
-        size_t te_len = 8;
-        if (te == std::string::npos) {
-            size_t tn = text.find("</noop>");
-            size_t tt = text.find("</thought>");
-            if (tn != std::string::npos && (tt == std::string::npos || tn < tt)) { te = tn; te_len = 7; }
-            else if (tt != std::string::npos) { te = tt; te_len = 10; }
-        }
+        size_t te_len = 0;
+        size_t te = q4_find_think_close(text, te_len);
         if (te != std::string::npos) {
             res.reasoning = text.substr(0, te);
             text = text.substr(te + te_len);
@@ -625,7 +653,7 @@ inline ParsedQwen4Output parse_qwen4_output(
         std::string blk = text.substr(tc_s + 11, end_p - (tc_s + 11));
         pos = (tc_e != std::string::npos) ? (tc_e + 12) : text.size();
 
-        // Format 1: Official Qwen4 `<function=NAME><parameter=K>V</parameter></function>` (supports 1 or multiple functions inside a single `<tool_call>` block!)
+        // Format 1: Official Qwen4 `<function=NAME><parameter=K>V</parameter></function>`
         size_t fpos = 0;
         bool parsed_f1 = false;
         while (fpos < blk.size()) {
@@ -636,33 +664,7 @@ inline ParsedQwen4Output parse_qwen4_output(
             std::string fn_name = blk.substr(fn_s + 10, fn_gt - (fn_s + 10));
             size_t fn_e = blk.find("</function>", fn_gt + 1);
             std::string fbody = blk.substr(fn_gt + 1, (fn_e != std::string::npos ? fn_e : blk.size()) - (fn_gt + 1));
-            const ToolDef* tdef = find_tdef(fn_name);
-            std::string args = "{";
-            bool first = true;
-            if (!(tdef && tdef->is_zero_arg)) {
-                size_t pp = 0;
-                while (pp < fbody.size()) {
-                    size_t ps = fbody.find("<parameter=", pp);
-                    if (ps == std::string::npos) break;
-                    size_t pgt = fbody.find('>', ps + 11);
-                    if (pgt == std::string::npos) break;
-                    std::string pname = fbody.substr(ps + 11, pgt - (ps + 11));
-                    size_t pe = fbody.find("</parameter>", pgt + 1);
-                    if (pe == std::string::npos) pe = fbody.size();
-                    std::string pval = fbody.substr(pgt + 1, pe - (pgt + 1));
-                    std::string stype;
-                    if (tdef) {
-                        auto it = tdef->param_types.find(pname);
-                        if (it != tdef->param_types.end()) stype = it->second;
-                    }
-                    if (!first) args += ",";
-                    first = false;
-                    args += "\"" + MiniJson::escape(pname) + "\":" + q4_format_param_val(pval, stype);
-                    pp = (pe < fbody.size()) ? (pe + 12) : fbody.size();
-                }
-            }
-            args += "}";
-            res.tool_calls.push_back({"call_" + req_id + "_" + std::to_string(res.tool_calls.size()), fn_name, args});
+            res.tool_calls.push_back({"call_" + req_id + "_" + std::to_string(res.tool_calls.size()), fn_name, q4_parse_xml_params(fbody, find_tdef(fn_name))});
             parsed_f1 = true;
             fpos = (fn_e != std::string::npos) ? (fn_e + 11) : blk.size();
         }
@@ -760,30 +762,7 @@ inline ParsedQwen4Output parse_qwen4_output(
                 rebuilt += res.content.substr(p, fs - p);
                 size_t fe = res.content.find("</function>", fgt + 1);
                 std::string fbody = res.content.substr(fgt + 1, (fe != std::string::npos ? fe : res.content.size()) - (fgt + 1));
-                std::string args = "{";
-                bool first = true;
-                if (!tdef->is_zero_arg) {
-                    size_t pp = 0;
-                    while (pp < fbody.size()) {
-                        size_t ps = fbody.find("<parameter=", pp);
-                        if (ps == std::string::npos) break;
-                        size_t pgt = fbody.find('>', ps + 11);
-                        if (pgt == std::string::npos) break;
-                        std::string pname = fbody.substr(ps + 11, pgt - (ps + 11));
-                        size_t pe = fbody.find("</parameter>", pgt + 1);
-                        if (pe == std::string::npos) pe = fbody.size();
-                        std::string pval = fbody.substr(pgt + 1, pe - (pgt + 1));
-                        std::string stype;
-                        auto it = tdef->param_types.find(pname);
-                        if (it != tdef->param_types.end()) stype = it->second;
-                        if (!first) args += ",";
-                        first = false;
-                        args += "\"" + MiniJson::escape(pname) + "\":" + q4_format_param_val(pval, stype);
-                        pp = (pe < fbody.size()) ? (pe + 12) : fbody.size();
-                    }
-                }
-                args += "}";
-                res.tool_calls.push_back({"call_" + req_id + "_" + std::to_string(res.tool_calls.size()), fn_name, args});
+                res.tool_calls.push_back({"call_" + req_id + "_" + std::to_string(res.tool_calls.size()), fn_name, q4_parse_xml_params(fbody, tdef)});
                 p = (fe != std::string::npos) ? (fe + 11) : res.content.size();
             }
             if (!res.tool_calls.empty()) res.content = std::move(rebuilt);

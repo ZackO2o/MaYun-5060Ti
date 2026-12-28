@@ -96,7 +96,6 @@ struct InferRequest {
     std::string reasoning_effort = "none";
     int thinking_budget = 0; // 0 = auto anti-overthinking safety net; >0 = explicit user budget
     std::string response_format_type; // "", "json_object", "json_schema"
-    bool wants_large_output = false;  // e.g. SVG generation needing >=3,300 output tokens inside 4096 budget
 
     std::vector<ToolDef> tools;
     std::string forced_tool_name;
@@ -625,6 +624,57 @@ private:
         }
     }
 
+    bool parse_max_tokens_field(const JsonVal& j, std::initializer_list<const char*> keys, int def_mt, int& out_mt, bool& explicit_mt, std::string& err) const {
+        explicit_mt = false;
+        out_mt = def_mt;
+        for (const char* k : keys) {
+            const JsonVal* v = j.get(k);
+            if (!v || v->type == JsonVal::Null) continue;
+            if (v->type != JsonVal::Number || !std::isfinite(v->num) || std::floor(v->num) != v->num) {
+                err = std::string(k) + " must be an integer"; return false;
+            }
+            if (v->num < 1.0) { err = std::string(k) + " must be at least 1"; return false; }
+            if (v->num > (double)max_ctx_) {
+                err = std::string(k) + " exceeds maximum context length (" + std::to_string(max_ctx_) + ")"; return false;
+            }
+            if (!explicit_mt) { out_mt = (int)v->num; explicit_mt = true; }
+        }
+        return true;
+    }
+
+    bool append_image_part(const JsonVal& part, const std::string& ptype, std::shared_ptr<InferRequest>& req, RichMessage& dst, std::string& err) {
+        if (pressure_.sample() >= PressureMonitor::Protect) { err = "503:Server memory pressure (Protect): multimodal temporarily paused"; return false; }
+        if (!vis_ || !vis_->is_ready()) { err = "Vision encoder is not initialized"; return false; }
+        std::vector<uint8_t> raw_img;
+        if (ptype == "image" && part.get("source") && part.get("source")->type == JsonVal::Object) {
+            const JsonVal* src = part.get("source");
+            std::string st = src->get("type") ? src->get("type")->as_str() : "";
+            if (st == "base64" && src->get("data")) {
+                if (!Qwen4VisionEncoder::decode_base64(src->get("data")->as_str(), raw_img) || raw_img.empty()) {
+                    err = "Invalid Anthropic base64 image data"; return false;
+                }
+            } else if (st == "url" && src->get("url")) {
+                if (!extract_image_bytes(src->get("url")->as_str(), raw_img, err)) return false;
+            } else { err = "Unsupported Anthropic image source type"; return false; }
+        } else {
+            std::string url;
+            const JsonVal* iu = part.get("image_url");
+            if (iu && iu->type == JsonVal::String) url = iu->str;
+            else if (iu && iu->type == JsonVal::Object && iu->get("url")) url = iu->get("url")->as_str();
+            else if (part.get("url") && part.get("url")->type == JsonVal::String) url = part.get("url")->str;
+            if (!extract_image_bytes(url, raw_img, err)) return false;
+        }
+        Q4VisionCacheEntry ve;
+        bool hit = false; uint64_t h64 = 0;
+        if (!vis_->encode_image(raw_img, ve, &hit, &h64)) { err = "Failed to decode or encode image"; return false; }
+        int img_idx = (int)req->vis_entries.size();
+        int n_vis = ve.num_visual_tokens;
+        req->vis_entries.push_back(std::move(ve));
+        req->vis_hashes.push_back(h64);
+        dst.pieces.push_back({true, img_idx, n_vis, ""});
+        return true;
+    }
+
     bool build_req(const JsonVal& j, bool is_anth, std::shared_ptr<InferRequest>& req, std::string& err) {
         req = std::make_shared<InferRequest>();
         req->req_id = "mayun-q4-" + std::to_string(++req_counter_);
@@ -647,28 +697,7 @@ private:
             return defv;
         };
         bool explicit_mt = false;
-        int mt = 8192;
-        for (const char* k : {"max_tokens", "max_completion_tokens", "max_output_tokens"}) {
-            const JsonVal* v = j.get(k);
-            if (!v || v->type == JsonVal::Null) continue;
-            if (v->type != JsonVal::Number || !std::isfinite(v->num) || std::floor(v->num) != v->num) {
-                err = std::string(k) + " must be an integer";
-                return false;
-            }
-            if (v->num < 1.0) {
-                err = std::string(k) + " must be at least 1";
-                return false;
-            }
-            if (v->num > (double)max_ctx_) {
-                err = std::string(k) + " exceeds maximum context length (" + std::to_string(max_ctx_) + ")";
-                return false;
-            }
-            if (!explicit_mt) {
-                mt = (int)v->num;
-                explicit_mt = true;
-            }
-        }
-        req->max_tokens = mt;
+        if (!parse_max_tokens_field(j, {"max_tokens", "max_completion_tokens", "max_output_tokens"}, 8192, req->max_tokens, explicit_mt, err)) return false;
         req->temperature = std::max(0.0f, (float)first_num({"temperature"}, 0.0));
         req->top_p = std::clamp((float)first_num({"top_p"}, 0.95), 1e-4f, 1.0f);
         req->reasoning_effort = "none";
@@ -872,40 +901,7 @@ private:
                         rm.content += t;
                         if (!t.empty()) rm.pieces.push_back({false, -1, 0, std::move(t)});
                     } else if (pt == "image_url" || pt == "input_image" || pt == "image") {
-                        if (pressure_.sample() >= PressureMonitor::Protect) { err = "503:Server memory pressure (Protect): multimodal temporarily paused"; return false; }
-                        if (!vis_ || !vis_->is_ready()) { err = "Vision encoder is not initialized"; return false; }
-                        std::vector<uint8_t> raw_img;
-                        if (pt == "image" && p.get("source") && p.get("source")->type == JsonVal::Object) {
-                            const JsonVal* src = p.get("source");
-                            std::string st = src->get("type") ? src->get("type")->as_str() : "";
-                            if (st == "base64" && src->get("data")) {
-                                if (!Qwen4VisionEncoder::decode_base64(src->get("data")->as_str(), raw_img) || raw_img.empty()) {
-                                    err = "Invalid Anthropic base64 image data"; return false;
-                                }
-                            } else if (st == "url" && src->get("url")) {
-                                if (!extract_image_bytes(src->get("url")->as_str(), raw_img, err)) return false;
-                            } else {
-                                err = "Unsupported Anthropic image source type"; return false;
-                            }
-                        } else {
-                            std::string url;
-                            const JsonVal* iu = p.get("image_url");
-                            if (iu && iu->type == JsonVal::String) url = iu->str;
-                            else if (iu && iu->type == JsonVal::Object && iu->get("url")) url = iu->get("url")->as_str();
-                            else if (p.get("url") && p.get("url")->type == JsonVal::String) url = p.get("url")->str;
-                            if (!extract_image_bytes(url, raw_img, err)) return false;
-                        }
-                        Q4VisionCacheEntry ve;
-                        bool hit = false;
-                        uint64_t h64 = 0;
-                        if (!vis_->encode_image(raw_img, ve, &hit, &h64)) {
-                            err = "Failed to decode or encode image"; return false;
-                        }
-                        int img_idx = (int)req->vis_entries.size();
-                        int n_vis = ve.num_visual_tokens;
-                        req->vis_entries.push_back(std::move(ve));
-                        req->vis_hashes.push_back(h64);
-                        rm.pieces.push_back({true, img_idx, n_vis, ""});
+                        if (!append_image_part(p, pt, req, rm, err)) return false;
                         msg_has_img = true;
                     } else if (pt == "thinking" && p.get("thinking")) rm.reasoning += p.get("thinking")->as_str();
                     else if (pt == "tool_use") {
@@ -937,37 +933,7 @@ private:
                                         tr.content += t;
                                         if (!t.empty()) tr.pieces.push_back({false, -1, 0, std::move(t)});
                                     } else if (tpt == "image" || tpt == "image_url" || tpt == "input_image") {
-                                        if (pressure_.sample() >= PressureMonitor::Protect) { err = "503:Server memory pressure (Protect): multimodal temporarily paused"; return false; }
-                                        if (!vis_ || !vis_->is_ready()) { err = "Vision encoder is not initialized"; return false; }
-                                        std::vector<uint8_t> raw_img;
-                                        if (tpt == "image" && tp.get("source") && tp.get("source")->type == JsonVal::Object) {
-                                            const JsonVal* src = tp.get("source");
-                                            std::string st = src->get("type") ? src->get("type")->as_str() : "";
-                                            if (st == "base64" && src->get("data")) {
-                                                if (!Qwen4VisionEncoder::decode_base64(src->get("data")->as_str(), raw_img) || raw_img.empty()) {
-                                                    err = "Invalid Anthropic base64 image in tool_result"; return false;
-                                                }
-                                            } else if (st == "url" && src->get("url")) {
-                                                if (!extract_image_bytes(src->get("url")->as_str(), raw_img, err)) return false;
-                                            } else { err = "Unsupported image source in tool_result"; return false; }
-                                        } else {
-                                            std::string url;
-                                            const JsonVal* iu = tp.get("image_url");
-                                            if (iu && iu->type == JsonVal::String) url = iu->str;
-                                            else if (iu && iu->type == JsonVal::Object && iu->get("url")) url = iu->get("url")->as_str();
-                                            else if (tp.get("url") && tp.get("url")->type == JsonVal::String) url = tp.get("url")->str;
-                                            if (!extract_image_bytes(url, raw_img, err)) return false;
-                                        }
-                                        Q4VisionCacheEntry ve;
-                                        bool hit = false; uint64_t h64 = 0;
-                                        if (!vis_->encode_image(raw_img, ve, &hit, &h64)) {
-                                            err = "Failed to decode or encode tool_result image"; return false;
-                                        }
-                                        int img_idx = (int)req->vis_entries.size();
-                                        int n_vis = ve.num_visual_tokens;
-                                        req->vis_entries.push_back(std::move(ve));
-                                        req->vis_hashes.push_back(h64);
-                                        tr.pieces.push_back({true, img_idx, n_vis, ""});
+                                        if (!append_image_part(tp, tpt, req, tr, err)) return false;
                                         tr_has_img = true;
                                     }
                                 }
@@ -985,15 +951,7 @@ private:
             if (!(rm.role == "user" && rm.content.empty() && rm.pieces.empty() && !extra_tools.empty())) msgs.push_back(std::move(rm));
         }
 
-        for (auto it = msgs.rbegin(); it != msgs.rend(); ++it) {
-            if (it->role == "user") {
-                std::string low = it->content;
-                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c){ return (char)std::tolower(c); });
-                if (low.find("svg") != std::string::npos) req->wants_large_output = true;
-                break;
-            }
-        }
-        auto prompt_spans = build_qwen4_prompt_spans(msgs, req->tools, req->reasoning_effort, req->forced_tool_name, rf_schema, req->tool_required, req->max_tokens);
+        auto prompt_spans = build_qwen4_prompt_spans(msgs, req->tools, req->reasoning_effort, req->forced_tool_name, rf_schema, req->tool_required);
         req->started_in_think = (req->forced_tool_name.empty() && req->reasoning_effort != "none");
 
         int32_t vis_start_id = tok_->special_id("<|vision_start|>"); if (vis_start_id < 0) vis_start_id = 248053;
@@ -1068,27 +1026,7 @@ private:
             return defv;
         };
         bool explicit_mt = false;
-        int mt = 16;
-        for (const char* k : {"max_tokens", "max_completion_tokens"}) {
-            const JsonVal* v = j.get(k);
-            if (!v || v->type == JsonVal::Null) continue;
-            if (v->type != JsonVal::Number || !std::isfinite(v->num) || std::floor(v->num) != v->num) {
-                err = std::string(k) + " must be an integer";
-                return false;
-            }
-            if (v->num < 1.0) {
-                err = std::string(k) + " must be at least 1";
-                return false;
-            }
-            if (v->num > (double)max_ctx_) {
-                err = std::string(k) + " exceeds maximum context length (" + std::to_string(max_ctx_) + ")";
-                return false;
-            }
-            mt = (int)v->num;
-            explicit_mt = true;
-            break;
-        }
-        req->max_tokens = mt;
+        if (!parse_max_tokens_field(j, {"max_tokens", "max_completion_tokens"}, 16, req->max_tokens, explicit_mt, err)) return false;
         req->temperature = std::max(0.0f, (float)first_num({"temperature"}, 0.0));
         req->top_p = std::clamp((float)first_num({"top_p"}, 0.95), 1e-4f, 1.0f);
 
@@ -1531,14 +1469,8 @@ private:
                     while (progress && conn_ok) {
                         progress = false;
                         if (st_mode == S_THINK) {
-                            size_t te = pend.find("</think>");
-                            size_t te_len = 8;
-                            if (te == std::string::npos) {
-                                size_t tn = pend.find("</noop>");
-                                size_t tt = pend.find("</thought>");
-                                if (tn != std::string::npos && (tt == std::string::npos || tn < tt)) { te = tn; te_len = 7; }
-                                else if (tt != std::string::npos) { te = tt; te_len = 10; }
-                            }
+                            size_t te_len = 0;
+                            size_t te = q4_find_think_close(pend, te_len);
                             size_t tc_in = (!req->tools.empty()) ? pend.find("<tool_call>") : std::string::npos;
                             if (te != std::string::npos && (tc_in == std::string::npos || te < tc_in)) {
                                 std::string rpart = pend.substr(0, te);
@@ -1785,14 +1717,10 @@ private:
         int eos2 = eng_->config().im_end_id;
         int32_t think_end_id = tok_->special_id("</think>");
         std::vector<int32_t> close_think_seq = tok_->encode(
-            "\n\nI have enough reasoning; I will now give a concise, accurate final answer.\n</think>\n\n", true
-        );
-        std::vector<int32_t> compact_close_think_seq = tok_->encode(
-            "\n\nDone thinking. Concise, honest final answer:\n</think>\n\n", true
+            "\n\nI have enough reasoning; I will now give a brief, direct, and honest final answer.\n</think>\n\n", true
         );
         std::vector<int32_t> short_close_think_seq = tok_->encode("\n</think>\n\n", true);
         if (close_think_seq.empty() && think_end_id >= 0) close_think_seq.push_back(think_end_id);
-        if (compact_close_think_seq.empty()) compact_close_think_seq = short_close_think_seq;
         if (short_close_think_seq.empty() && think_end_id >= 0) short_close_think_seq.push_back(think_end_id);
         // Dynamic 18-block contiguous GDDR7 Hot FP8 KV pool: 18 x 16,384 = 294,912 tokens (288K -> full 256K+32K in GDDR7!)
         static constexpr int N_KV_BLKS = 18;
@@ -1820,8 +1748,23 @@ private:
         };
         const int cap_think_low   = env_int("MAYUN_THINK_CAP_LOW",    512);
         const int cap_think_med   = env_int("MAYUN_THINK_CAP_MEDIUM", 768);
-        const int cap_think_high  = env_int("MAYUN_THINK_CAP_HIGH",   1536);
+        const int cap_think_high  = env_int("MAYUN_THINK_CAP_HIGH",   2048);
         const int cap_think_xhigh = env_int("MAYUN_THINK_CAP_XHIGH",  3072);
+
+        auto compute_store_L = [&](const std::shared_ptr<InferRequest>& r) -> int {
+            int n = (int)r->prompt_ids.size();
+            if (n < 260) return 0;
+            if (!r->is_completions) {
+                for (int i = n - 1; i >= 256; --i) {
+                    if (r->prompt_ids[i] == eos2) {
+                        int cand = i & ~3;
+                        if (cand >= 256 && cand < n) return cand;
+                        break;
+                    }
+                }
+            }
+            return (n - 1) & ~3;
+        };
 
         struct PrefillJob {
             int sid = 0;
@@ -1844,17 +1787,12 @@ private:
             double ema_acc = 3.5;
             int df_steps = 0, df_m5_steps = 0, df_m8_steps = 0, df_acc_sum = 0;
             double df_ms_draft = 0.0, df_ms_verify = 0.0, df_ms_rb = 0.0;
-            // 3-Layer Anti-"雷霆大思考" Guard: effort cap + semantic thrashing detector + verbatim loop breaker
+            // Lightweight Anti-Overthinking Guard: scale-invariant budget + exact/trigram loop breaker
             bool in_think = false;
             bool df_disabled = false;
             bool cb_tripped = false;
-            bool used_batch_spec = false;
             int think_toks = 0;
             int think_budget = 0;
-            int doubt_hits = 0;
-            int doubt_limit = 0;
-            int last_doubt_tok = -100;
-            std::string think_tail;
             std::string think_window;
             std::unordered_map<uint64_t, int> think_ngrams;
             std::unordered_map<uint64_t, int> ans_ngrams;
@@ -1900,14 +1838,13 @@ private:
             if (think_end_id >= 0 && tok == think_end_id) {
                 a.in_think = false;
                 a.think_ngrams.clear();
-                a.think_tail.clear();
                 a.think_window.clear();
                 return true;
             }
             a.think_toks++;
             a.req->reasoning_tokens.store(a.think_toks, std::memory_order_relaxed);
             bool loop_hit = false;
-            // Layer 2a: Exact 20-token n-gram loop detector inside <think>
+            // Exact 20-token n-gram loop detector inside <think>
             if (a.think_toks >= 96 && seq_len >= 20 && seq_len <= a.full_seq.size()) {
                 uint64_t h = 14695981039346656037ULL;
                 size_t base = seq_len - 20;
@@ -1917,7 +1854,7 @@ private:
                 }
                 if (++a.think_ngrams[h] >= 3) loop_hit = true;
             }
-            // Layer 2b + 2c: Real-time semantic thrashing + unified EN/CJK 3-gram soft-loop pivot inside <think>
+            // Unified EN/CJK 3-gram soft-loop detector inside <think>
             if (!loop_hit) {
                 std::string piece = tok_->decode_one(tok, false);
                 if (!piece.empty()) {
@@ -1928,48 +1865,16 @@ private:
                         a.think_window.erase(0, cut);
                     }
                 }
-                if (a.doubt_limit > 0) {
-                    a.think_tail += piece;
-                    if (a.think_tail.size() > 64) a.think_tail.erase(0, a.think_tail.size() - 48);
-                    if (a.think_toks - a.last_doubt_tok >= 14) {
-                        static const char* kDoubtMarkers[] = {
-                            "Wait,", "Wait ", "\nWait", "Hold on", "Actually,",
-                            "Let me recount", "Let me re-count", "Try again", "Let's try again",
-                            "Oops", "Not quite", "Draft ", "Attempt ",
-                            "\xE7\xAD\x89\xE7\xAD\x89",           // 等等
-                            "\xE4\xB8\x8D\xE5\xAF\xB9",           // 不对
-                            "\xE9\x87\x8D\xE6\x96\xB0\xE6\x95\xB0", // 重新数
-                            "\xE5\x86\x8D\xE6\x95\xB0",           // 再数
-                            "\xE9\x87\x8D\xE6\x9D\xA5",           // 重来
-                            "\xE5\x86\x8D\xE6\x9D\xA5\xE4\xB8\x80\xE6\xAC\xA1", // 再来一次
-                            "\xE4\xB8\x8D\xE8\xA1\x8C"            // 不行
-                        };
-                        for (const char* mk : kDoubtMarkers) {
-                            if (a.think_tail.find(mk) != std::string::npos) {
-                                a.doubt_hits++;
-                                a.last_doubt_tok = a.think_toks;
-                                a.think_tail.clear();
-                                break;
-                            }
-                        }
-                    }
-                    if (a.think_toks >= 220 && a.doubt_hits >= a.doubt_limit) loop_hit = true;
-                }
-                if (!loop_hit && a.think_toks >= 320 && (a.think_toks & 31) == 0) {
-                    if (detect_trigram_soft_loop(a.think_window)) loop_hit = true;
+                if (a.think_toks >= 320 && (a.think_toks & 31) == 0 && detect_trigram_soft_loop(a.think_window)) {
+                    loop_hit = true;
                 }
             }
             if (a.force_queue.empty() && !close_think_seq.empty() &&
                 (loop_hit || (a.think_budget > 0 && a.think_toks >= a.think_budget))) {
                 int rem_toks = a.req->max_tokens - a.generated;
                 int rem_kv   = a.kv_cap - a.pos - 4;
-                if (a.req->max_tokens > 600 && rem_toks > (int)close_think_seq.size() + 32 && rem_kv > (int)close_think_seq.size() + 4) {
-                    a.force_queue = close_think_seq;
-                } else if (rem_toks > (int)compact_close_think_seq.size() + 10 && rem_kv > (int)compact_close_think_seq.size() + 4) {
-                    a.force_queue = compact_close_think_seq;
-                } else {
-                    a.force_queue = short_close_think_seq;
-                }
+                a.force_queue = (rem_toks > (int)close_think_seq.size() + 10 && rem_kv > (int)close_think_seq.size() + 4)
+                                ? close_think_seq : short_close_think_seq;
                 a.req->thinking_forced_close.store(true, std::memory_order_relaxed);
                 thinking_forced_closes_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_hit) {
@@ -1978,7 +1883,6 @@ private:
                 }
                 a.in_think = false;
                 a.think_ngrams.clear();
-                a.think_tail.clear();
                 a.think_window.clear();
             }
             return true;
@@ -2057,23 +1961,6 @@ private:
                     int cached = (!req->want_prompt_logprobs) ? eng_->prefix_cache_restore(0, req->cache_salt, req->prompt_ids, vstamps) : 0;
                     req->cached_prompt_tokens = cached;
 
-                    auto compute_store_L = [&](const std::shared_ptr<InferRequest>& r) -> int {
-                        int n = (int)r->prompt_ids.size();
-                        if (n < 260) return 0;
-                        if (!r->is_completions) {
-                            // Align chat prefix-cache boundary right before `<|im_end|>\n<|im_start|>assistant`
-                            // so BOTH exact warm replays AND multi-turn text/vision follow-ups hit prefix cache!
-                            for (int i = n - 1; i >= 256; --i) {
-                                if (r->prompt_ids[i] == eos2) {
-                                    int cand = i & ~3;
-                                    if (cand >= 256 && cand < n) return cand;
-                                    break;
-                                }
-                            }
-                        }
-                        return (n - 1) & ~3;
-                    };
-
                     std::vector<TopKCandidate> top;
                     int store_L = (!req->want_prompt_logprobs && cached == 0 && plen <= eng_->gpu_kv_cap())
                                   ? compute_store_L(req) : 0;
@@ -2135,29 +2022,16 @@ private:
                     prefilling.erase(prefilling.begin() + (ptrdiff_t)best_i);
                 } else {
                     int plen = (int)pj.req->prompt_ids.size();
-                    int store_L = 0;
+                    int store_L = pj.stored_prefix ? 0 : compute_store_L(pj.req);
                     int sys_store_L = 0;
-                    if (plen >= 260) {
-                        if (!pj.req->is_completions) {
-                            for (int i = plen - 1; i >= 256; --i) {
-                                if (pj.req->prompt_ids[i] == eos2) {
-                                    int cand = i & ~3;
-                                    if (cand >= 256 && cand < plen) store_L = cand;
-                                    break;
-                                }
-                            }
-                            if (!pj.stored_sys_prefix && store_L > 256) {
-                                for (int i = 256; i < store_L; ++i) {
-                                    if (pj.req->prompt_ids[i] == eos2) {
-                                        int cand = i & ~3;
-                                        if (cand >= 256 && cand < store_L) { sys_store_L = cand; break; }
-                                    }
-                                }
+                    if (!pj.stored_sys_prefix && !pj.req->is_completions && store_L > 256) {
+                        for (int i = 256; i < store_L; ++i) {
+                            if (pj.req->prompt_ids[i] == eos2) {
+                                int cand = i & ~3;
+                                if (cand >= 256 && cand < store_L) { sys_store_L = cand; break; }
                             }
                         }
-                        if (store_L == 0) store_L = (plen - 1) & ~3;
                     }
-                    if (pj.stored_prefix) store_L = 0;
                     int fk = (pj.req->temperature <= 1e-5f) ? 4 : 64;
                     const auto* vsplices = pj.req->vis_splices.empty() ? nullptr : &pj.req->vis_splices;
                     const auto* vstamps  = pj.req->img_stamps.empty()  ? nullptr : &pj.req->img_stamps;
@@ -2243,34 +2117,13 @@ private:
                                 if (pj.req->thinking_budget > 0) {
                                     int rsv = std::clamp(pj.req->max_tokens / 4, 64, 1024);
                                     aj.think_budget = std::min(pj.req->thinking_budget, std::max(16, pj.req->max_tokens - rsv));
-                                    aj.doubt_limit = 0; // Honor explicit user budget_tokens without early doubt cut
                                 } else {
+                                    // Single scale-invariant reserve-first budget formula (zero task-specific heuristics!)
                                     const std::string& reff = pj.req->reasoning_effort;
-                                    int effort_cap = cap_think_med;
-                                    if (reff == "low") { effort_cap = cap_think_low; aj.doubt_limit = 5; }
-                                    else if (reff == "high") { effort_cap = cap_think_high; aj.doubt_limit = 7; }
-                                    else if (reff == "xhigh") { effort_cap = cap_think_xhigh; aj.doubt_limit = 10; }
-                                    else { effort_cap = cap_think_med; aj.doubt_limit = 5; }
-                                    int mt_budget = pj.req->max_tokens;
-                                    if (mt_budget <= 600) {
-                                        // Tight budgets (e.g. 400): cap thinking <= 20% + compact 10-tok bridge -> ~305 clean answer tokens!
-                                        aj.think_budget = std::min(effort_cap, std::max(24, (mt_budget * 20) / 100));
-                                        aj.doubt_limit = std::min(aj.doubt_limit, 3);
-                                    } else if (mt_budget <= 1536) {
-                                        // Medium budgets (e.g. 1024): cap thinking <= 40% -> ~600 clean answer tokens!
-                                        aj.think_budget = std::min(effort_cap, (mt_budget * 40) / 100);
-                                        aj.doubt_limit = std::min(aj.doubt_limit, 5);
-                                    } else if (mt_budget <= 4096) {
-                                        // 4096 budget: preserve >=3,300 output tokens for SVG generation; give full 2048 think to high math/Collatz!
-                                        int cap_4k = pj.req->wants_large_output
-                                            ? ((reff == "low") ? 384 : ((reff == "high" || reff == "xhigh") ? 768 : 512))
-                                            : ((reff == "low") ? 512 : ((reff == "high") ? 2048 : ((reff == "xhigh") ? 2560 : 768)));
-                                        aj.think_budget = std::min(cap_4k, mt_budget - 1024);
-                                    } else {
-                                        int eff_hi = (reff == "high") ? std::max(effort_cap, 2048) : effort_cap;
-                                        int rsv = std::clamp(mt_budget / 5, 256, 1024);
-                                        aj.think_budget = std::min(eff_hi, std::max(32, mt_budget - rsv));
-                                    }
+                                    int effort_cap = (reff == "low") ? cap_think_low : ((reff == "high") ? cap_think_high : ((reff == "xhigh") ? cap_think_xhigh : cap_think_med));
+                                    int effort_pct = (reff == "low") ? 30 : ((reff == "high") ? 55 : ((reff == "xhigh") ? 65 : 40));
+                                    int avail = pj.req->max_tokens - std::min(312, (pj.req->max_tokens * 4) / 5);
+                                    aj.think_budget = std::min(effort_cap, std::max(12, (avail * effort_pct) / 100));
                                 }
                                 update_think_guard(aj, first, aj.full_seq.size());
                             }
@@ -2434,7 +2287,6 @@ private:
                         for (int i = 0; i < cur_B; ++i) {
                             auto& a = active[i];
                             int n_emit = bitems[i].n_commit;
-                            a.used_batch_spec = true;
                             a.df_steps++;
                             a.df_acc_sum += n_emit;
                             a.ema_acc = 0.88 * a.ema_acc + 0.12 * (double)n_emit;
@@ -2497,7 +2349,7 @@ private:
                                 bool hit_eos = (!a.req->ignore_eos && (nxt == eos1 || nxt == eos2));
                                 if (!keep || hit_eos || a.generated >= a.req->max_tokens || a.pos >= a.kv_cap - 2 || a.req->cancelled.load()) {
                                     if (eng_->dflash_stats_enabled() && a.df_steps > 0) {
-                                        const char* tag = a.used_batch_spec ? "DFlash2-Batch v16.0" : (a.cb_tripped ? "DFlash2+SAM v16.0 CB-FALLBACK" : "DFlash2+SAM v16.0 TAIL");
+                                        const char* tag = a.cb_tripped ? "DFlash2+SAM v16.0 CB-FALLBACK" : "DFlash2+SAM v16.0 TAIL";
                                         printf("[%s] slot=%d T=%.2f steps=%d (M<=5:%d M>=8:%d) avg_acc=%.2f ema=%.2f | draft=%.2fms ver=%.2fms rb=%.2fms | gen=%d\n",
                                                tag, a.sid, a.req->temperature, a.df_steps, a.df_m5_steps, a.df_m8_steps,
                                                (double)a.df_acc_sum / a.df_steps, a.ema_acc,
