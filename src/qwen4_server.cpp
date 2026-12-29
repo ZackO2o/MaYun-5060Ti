@@ -125,6 +125,11 @@ struct InferRequest {
     std::atomic<int>  reasoning_tokens{0};
     std::atomic<bool> thinking_forced_close{false};
     std::atomic<bool> loop_broken{false};
+    std::chrono::steady_clock::time_point t_enqueued{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point t_first_tok{};
+    bool has_first_tok = false;
+    bool used_exclusive = false;
+    const char* loop_reason = "none";
 };
 
 // 100% Original MaYun V1.0.0 5-State Hysteresis Host-Memory Pressure Guard (0-fork /proc/meminfo, 250ms cache!)
@@ -992,6 +997,8 @@ private:
                               ") were paused on this turn to prevent an infinite loop. Do NOT emit tool-call markup; "
                               "briefly summarize what has already been tried, what results were observed, and ask the user how to proceed.";
                 req->temperature = std::max(req->temperature, 0.35f);
+                req->loop_broken.store(true, std::memory_order_relaxed);
+                req->loop_reason = "tool_cycle_hard";
                 loop_breaks_.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -1166,7 +1173,11 @@ private:
                 }
             }
         }
-        { std::lock_guard<std::mutex> lk(req->mtx); req->out_tokens.push_back(tid); }
+        {
+            std::lock_guard<std::mutex> lk(req->mtx);
+            if (!req->has_first_tok) { req->t_first_tok = std::chrono::steady_clock::now(); req->has_first_tok = true; }
+            req->out_tokens.push_back(tid);
+        }
         req->cv.notify_one();
         return true;
     }
@@ -1798,10 +1809,38 @@ private:
         };
 
         auto finish_req = [&](std::shared_ptr<InferRequest>& r, int generated) {
-            std::lock_guard<std::mutex> lk(r->mtx);
-            r->finish_reason = r->stopped_by_seq ? "stop" : ((generated >= r->max_tokens) ? "length" : "stop");
-            r->finished = true;
-            r->cv.notify_all();
+            auto t_end = std::chrono::steady_clock::now();
+            std::string fr;
+            bool has_ft = false;
+            std::chrono::steady_clock::time_point t_ft;
+            {
+                std::lock_guard<std::mutex> lk(r->mtx);
+                r->finish_reason = r->stopped_by_seq ? "stop" : ((generated >= r->max_tokens) ? "length" : "stop");
+                fr = r->finish_reason;
+                has_ft = r->has_first_tok;
+                t_ft = r->t_first_tok;
+                r->finished = true;
+                r->cv.notify_all();
+            }
+            // Desensitized single-line request telemetry (ZERO user prompt/response content logged!)
+            double tot_s  = std::chrono::duration<double>(t_end - r->t_enqueued).count();
+            double ttft_ms = has_ft ? std::chrono::duration<double, std::milli>(t_ft - r->t_enqueued).count() : (tot_s * 1000.0);
+            double dec_s  = has_ft ? std::chrono::duration<double>(t_end - t_ft).count() : tot_s;
+            double dec_tps = (generated > 1 && dec_s > 1e-4) ? ((generated - 1) / dec_s) : 0.0;
+            time_t now_t = std::time(nullptr);
+            struct tm tm_loc{};
+            localtime_r(&now_t, &tm_loc);
+            char ts[24];
+            strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_loc);
+            const char* ep = r->is_completions ? "cmpl" : (r->is_anthropic ? "anth" : "chat");
+            printf("[REQ] %s id=%s ep=%s excl=%d eff=%s T=%.2f pt=%zu cached=%d mt=%d rt=%d ct=%d fr=%s ttft=%.1fms tot=%.2fs dec=%.1ft/s tfc=%d lb=%s cancel=%d\n",
+                   ts, r->req_id.c_str(), ep, r->used_exclusive ? 1 : 0, r->reasoning_effort.c_str(), r->temperature,
+                   r->prompt_ids.size(), r->cached_prompt_tokens, r->max_tokens,
+                   r->reasoning_tokens.load(std::memory_order_relaxed), generated, fr.c_str(),
+                   ttft_ms, tot_s, dec_tps,
+                   r->thinking_forced_close.load(std::memory_order_relaxed) ? 1 : 0,
+                   r->loop_reason, r->cancelled.load(std::memory_order_relaxed) ? 1 : 0);
+            fflush(stdout);
         };
 
         // Effort-calibrated default thinking ceilings (prevent "雷霆大思考" when clients send max_tokens=8192/32768!)
@@ -1872,6 +1911,7 @@ private:
                         thinking_forced_closes_.fetch_sub(1, std::memory_order_relaxed);
                     }
                     if (a.req->loop_broken.exchange(false, std::memory_order_relaxed)) {
+                        a.req->loop_reason = "none";
                         loop_breaks_.fetch_sub(1, std::memory_order_relaxed);
                     }
                     return true;
@@ -1892,6 +1932,7 @@ private:
                     }
                     if (++a.ans_ngrams[h] >= 6) {
                         a.req->loop_broken.store(true, std::memory_order_relaxed);
+                        a.req->loop_reason = "ans_64tok";
                         loop_breaks_.fetch_add(1, std::memory_order_relaxed);
                         return false;
                     }
@@ -1907,6 +1948,7 @@ private:
             a.think_toks++;
             a.req->reasoning_tokens.store(a.think_toks, std::memory_order_relaxed);
             bool loop_hit = false;
+            const char* hit_reason = nullptr;
             // Exact 20-token n-gram loop detector inside <think>
             if (a.think_toks >= 96 && seq_len >= 20 && seq_len <= a.full_seq.size()) {
                 uint64_t h = 14695981039346656037ULL;
@@ -1915,7 +1957,7 @@ private:
                     h ^= (uint64_t)(uint32_t)a.full_seq[base + k];
                     h *= 1099511628211ULL;
                 }
-                if (++a.think_ngrams[h] >= 3) loop_hit = true;
+                if (++a.think_ngrams[h] >= 3) { loop_hit = true; hit_reason = "think_ngram"; }
             }
             // Unified EN/CJK 3-gram soft-loop detector inside <think>
             if (!loop_hit) {
@@ -1929,7 +1971,7 @@ private:
                     }
                 }
                 if (a.think_toks >= 320 && (a.think_toks & 31) == 0 && detect_trigram_soft_loop(a.think_window)) {
-                    loop_hit = true;
+                    loop_hit = true; hit_reason = "think_trigram";
                 }
             }
             if (a.force_queue.empty() && !close_think_seq.empty() &&
@@ -1942,6 +1984,7 @@ private:
                 thinking_forced_closes_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_hit) {
                     a.req->loop_broken.store(true, std::memory_order_relaxed);
+                    if (hit_reason) a.req->loop_reason = hit_reason;
                     loop_breaks_.fetch_add(1, std::memory_order_relaxed);
                 }
                 a.in_think = false;
@@ -1984,6 +2027,51 @@ private:
             }
         };
 
+        // Shared first-token promotion (used by BOTH regular concurrent prefill AND exclusive 1M-context prefill!)
+        auto promote_prefill_to_active = [&](PrefillJob& pj, const TopKCandidate* top_ptr, int fk) {
+            if (pj.req->max_tokens <= 0 || pj.req->cancelled.load()) {
+                finish_req(pj.req, 0);
+                release_slot(pj.sid, pj.blk0, pj.nblks);
+                return;
+            }
+            int plen = (int)pj.req->prompt_ids.size();
+            uint64_t rng = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() + (uint64_t)pj.sid * 0xBF58476D1CE4E5B9ULL);
+            int32_t first = sample_topk_candidates(top_ptr, fk, pj.req->temperature, pj.req->top_p, rng);
+            std::string sacc;
+            bool keep = push_token(pj.req, first, sacc);
+            bool hit_eos = (!pj.req->ignore_eos && (first == eos1 || first == eos2));
+            if (!keep || hit_eos || pj.req->max_tokens <= 1 || pj.req->cancelled.load()) {
+                finish_req(pj.req, 1);
+                release_slot(pj.sid, pj.blk0, pj.nblks);
+                return;
+            }
+            int32_t p1 = (plen >= 1) ? pj.req->prompt_ids[plen - 1] : eos1;
+            int32_t p2 = (plen >= 2) ? pj.req->prompt_ids[plen - 2] : eos1;
+            ActiveJob aj;
+            aj.sid = pj.sid; aj.blk0 = pj.blk0; aj.nblks = pj.nblks; aj.kv_cap = pj.kv_cap;
+            aj.req = pj.req;
+            aj.cur = first; aj.prev1 = p1; aj.prev2 = p2;
+            aj.pos = plen; aj.generated = 1; aj.rng = rng;
+            aj.sacc = std::move(sacc);
+            aj.full_seq = pj.req->prompt_ids;
+            aj.full_seq.push_back(first);
+            aj.in_think = pj.req->started_in_think && (think_end_id >= 0);
+            if (aj.in_think) {
+                if (pj.req->thinking_budget > 0) {
+                    int rsv = std::clamp(pj.req->max_tokens / 4, 64, 1024);
+                    aj.think_budget = std::min(pj.req->thinking_budget, std::max(16, pj.req->max_tokens - rsv));
+                } else {
+                    const std::string& reff = pj.req->reasoning_effort;
+                    int effort_cap = (reff == "low") ? cap_think_low : ((reff == "high") ? cap_think_high : ((reff == "xhigh") ? cap_think_xhigh : cap_think_med));
+                    int effort_pct = (reff == "low") ? 30 : ((reff == "high") ? 55 : ((reff == "xhigh") ? 65 : 40));
+                    int avail = pj.req->max_tokens - std::min(312, (pj.req->max_tokens * 4) / 5);
+                    aj.think_budget = std::min(effort_cap, std::max(12, (avail * effort_pct) / 100));
+                }
+                update_think_guard(aj, first, aj.full_seq.size());
+            }
+            active.push_back(std::move(aj));
+        };
+
         while (running_) {
             // 0. Proactive Host-RAM Pressure Reclaim: release non-swappable pinned prefix slabs BEFORE hitting Drain/503!
             {
@@ -2010,12 +2098,16 @@ private:
                 if (!running_) break;
 
                 // Exclusive Long-Context (>256K) or Exact-Logprobs Request runs cleanly on slot 0 (full 1M context!)
+                // AND flows into unified `active` loop so it receives 100% of think_budget + 3-layer loop breakers (0 runaway loops!)
                 if (is_exclusive(pending_.front())) {
                     auto req = pending_.front();
                     pending_.erase(pending_.begin());
                     pending_count_.store((int)pending_.size(), std::memory_order_relaxed);
                     lk.unlock();
 
+                    req->used_exclusive = true;
+                    slot_used[0] = true;
+                    for (int b = 0; b < N_KV_BLKS; ++b) blk_owner[b] = 0;
                     eng_->configure_slot(0, 0, max_ctx_);
                     int fk = (req->temperature <= 1e-5f) ? 4 : 64;
                     int plen = (int)req->prompt_ids.size();
@@ -2036,15 +2128,8 @@ private:
                                                       req->want_prompt_logprobs ? &req->prompt_logprobs : nullptr,
                                                       nullptr, nullptr, vsplices);
                     }
-                    uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() ^ (uint64_t)(uintptr_t)req.get();
-                    int32_t first_tok = sample_topk_candidates(top.data(), fk, req->temperature, req->top_p, rng);
-                    std::string sacc;
-                    Qwen4Engine::GenStats gs{};
-                    auto gen = eng_->generate_single(
-                        0, req->prompt_ids, first_tok, req->max_tokens, req->temperature, req->top_p, &gs,
-                        [&](int32_t tid) { return push_token(req, tid, sacc); }, req->ignore_eos
-                    );
-                    finish_req(req, (int)gen.size());
+                    PrefillJob excl_pj{0, 0, N_KV_BLKS, max_ctx_, req, plen, true, true};
+                    promote_prefill_to_active(excl_pj, top.data(), fk);
                     continue;
                 }
             }
@@ -2071,46 +2156,6 @@ private:
 
             // 3. Shortest-Remaining-Prefill-First (SRPF) Packed Multi-Seq TBO Prefill + Single-Seq Chunked-Prefill
             if (!prefilling.empty()) {
-                auto promote_prefill_to_active = [&](PrefillJob& pj, const TopKCandidate* top_ptr, int fk) {
-                    int plen = (int)pj.req->prompt_ids.size();
-                    uint64_t rng = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() + (uint64_t)pj.sid * 0xBF58476D1CE4E5B9ULL);
-                    int32_t first = sample_topk_candidates(top_ptr, fk, pj.req->temperature, pj.req->top_p, rng);
-                    std::string sacc;
-                    bool keep = push_token(pj.req, first, sacc);
-                    bool hit_eos = (!pj.req->ignore_eos && (first == eos1 || first == eos2));
-                    if (!keep || hit_eos || pj.req->max_tokens <= 1 || pj.req->cancelled.load()) {
-                        finish_req(pj.req, 1);
-                        release_slot(pj.sid, pj.blk0, pj.nblks);
-                        return;
-                    }
-                    int32_t p1 = (plen >= 1) ? pj.req->prompt_ids[plen - 1] : eos1;
-                    int32_t p2 = (plen >= 2) ? pj.req->prompt_ids[plen - 2] : eos1;
-                    ActiveJob aj;
-                    aj.sid = pj.sid; aj.blk0 = pj.blk0; aj.nblks = pj.nblks; aj.kv_cap = pj.kv_cap;
-                    aj.req = pj.req;
-                    aj.cur = first; aj.prev1 = p1; aj.prev2 = p2;
-                    aj.pos = plen; aj.generated = 1; aj.rng = rng;
-                    aj.sacc = std::move(sacc);
-                    aj.full_seq = pj.req->prompt_ids;
-                    aj.full_seq.push_back(first);
-                    aj.in_think = pj.req->started_in_think && (think_end_id >= 0);
-                    if (aj.in_think) {
-                        if (pj.req->thinking_budget > 0) {
-                            int rsv = std::clamp(pj.req->max_tokens / 4, 64, 1024);
-                            aj.think_budget = std::min(pj.req->thinking_budget, std::max(16, pj.req->max_tokens - rsv));
-                        } else {
-                            // Single scale-invariant reserve-first budget formula (zero task-specific heuristics!)
-                            const std::string& reff = pj.req->reasoning_effort;
-                            int effort_cap = (reff == "low") ? cap_think_low : ((reff == "high") ? cap_think_high : ((reff == "xhigh") ? cap_think_xhigh : cap_think_med));
-                            int effort_pct = (reff == "low") ? 30 : ((reff == "high") ? 55 : ((reff == "xhigh") ? 65 : 40));
-                            int avail = pj.req->max_tokens - std::min(312, (pj.req->max_tokens * 4) / 5);
-                            aj.think_budget = std::min(effort_cap, std::max(12, (avail * effort_pct) / 100));
-                        }
-                        update_think_guard(aj, first, aj.full_seq.size());
-                    }
-                    active.push_back(std::move(aj));
-                };
-
                 auto find_sys_store_L = [&](const PrefillJob& pj, int store_L) -> int {
                     if (pj.stored_sys_prefix || pj.req->is_completions || store_L <= 256) return 0;
                     for (int i = 256; i < store_L; ++i) {
