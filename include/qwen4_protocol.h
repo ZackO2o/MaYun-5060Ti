@@ -256,13 +256,100 @@ inline bool q4_parse_tool_args(const std::string& raw, JsonVal& out) {
     return true;
 }
 
+struct ToolLoopDiag {
+    int level = 0; // 0=normal, 1=soft break (nudge+diversify), 2=hard break (pause tools for 1 recovery turn)
+    std::string repeated_names;
+};
+
+// Detect cross-turn agent tool-call cycles (Period-1 A->A, Period-2 A->B->A->B, Period-3 A->B->C->A->B->C,
+// or stale identical consecutive tool responses) without false-triggering on progressing multi-step chains!
+inline ToolLoopDiag q4_detect_tool_loop(const std::vector<RichMessage>& messages) {
+    ToolLoopDiag res;
+    struct TurnSig { std::string call_sig, names, resp_sig; };
+    auto norm_ws = [](const std::string& s) {
+        std::string o; o.reserve(s.size());
+        for (char c : s) if (c != ' ' && c != '\t' && c != '\r' && c != '\n') o.push_back(c);
+        return o;
+    };
+    std::vector<TurnSig> turns;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto& m = messages[i];
+        if (m.role == "user") {
+            // Short continuation prompts ("继续", "continue", "retry") keep tracking the active cycle!
+            if (m.content.size() > 64) turns.clear();
+        } else if (m.role == "assistant" && !m.tool_calls.empty()) {
+            TurnSig ts;
+            for (size_t j = 0; j < m.tool_calls.size(); ++j) {
+                if (j > 0) { ts.call_sig += "|"; ts.names += ","; }
+                ts.call_sig += m.tool_calls[j].name + ":" + norm_ws(m.tool_calls[j].args_json);
+                ts.names += m.tool_calls[j].name;
+            }
+            size_t k = i + 1;
+            while (k < messages.size() && messages[k].role == "tool") {
+                if (!ts.resp_sig.empty()) ts.resp_sig += "\x1f";
+                ts.resp_sig += messages[k].content;
+                ++k;
+            }
+            turns.push_back(std::move(ts));
+        }
+    }
+    size_t n = turns.size();
+    if (n < 2) return res;
+
+    for (size_t p = 1; p <= 3; ++p) {
+        if (n < 2 * p) continue;
+        int reps = 1;
+        bool same_resp = true;
+        while (n >= (size_t)(reps + 1) * p) {
+            bool ok = true;
+            for (size_t j = 0; j < p; ++j) {
+                const auto& cur = turns[n - p + j];
+                const auto& prv = turns[n - (reps + 1) * p + j];
+                if (cur.call_sig != prv.call_sig) { ok = false; break; }
+                if (cur.resp_sig != prv.resp_sig) same_resp = false;
+            }
+            if (!ok) break;
+            ++reps;
+        }
+        if ((p == 1 && ((reps >= 2 && same_resp) || reps >= 3)) ||
+            (p >= 2 && reps >= 2)) {
+            int lv = (reps >= 3) ? 2 : 1;
+            if (lv > res.level) {
+                res.level = lv;
+                res.repeated_names.clear();
+                for (size_t j = 0; j < p; ++j) {
+                    if (j > 0) res.repeated_names += " -> ";
+                    res.repeated_names += turns[n - p + j].names;
+                }
+            }
+        }
+    }
+
+    if (n >= 4 && !turns.back().resp_sig.empty()) {
+        int stale = 1;
+        for (size_t i = n - 1; i > 0; --i) {
+            if (turns[i - 1].resp_sig == turns.back().resp_sig) ++stale;
+            else break;
+        }
+        if (stale >= 6 && res.level < 2) {
+            res.level = 2;
+            res.repeated_names = turns.back().names + " (identical output x" + std::to_string(stale) + ")";
+        } else if (stale >= 4 && res.level < 1) {
+            res.level = 1;
+            res.repeated_names = turns.back().names + " (identical output x" + std::to_string(stale) + ")";
+        }
+    }
+    return res;
+}
+
 inline std::vector<PromptSpan> build_qwen4_prompt_spans(
     const std::vector<RichMessage>& messages,
     const std::vector<ToolDef>& tools,
     const std::string& reasoning_effort,
     const std::string& forced_tool_name,
     const std::string& response_format_schema,
-    bool tool_required = false
+    bool tool_required = false,
+    const std::string& loop_notice = ""
 ) {
     std::string sys_text;
     for (const auto& m : messages) {
@@ -335,6 +422,9 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
         if (tool_required) {
             q4_push_span(spans, "\n\nYou MUST call at least one of the available tools in your response.", false);
         }
+        if (!loop_notice.empty()) {
+            q4_push_span(spans, "\n\n" + loop_notice, false);
+        }
         if (!sys_text.empty()) q4_push_span(spans, "\n\n" + sys_text, false);
         q4_push_span(spans, "<|im_end|>", true);
         q4_push_span(spans, "\n", false);
@@ -362,6 +452,11 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
         if (!sys_text.empty()) {
             if (wrote_sys) q4_push_span(spans, "\n\n", false);
             q4_push_span(spans, sys_text, false);
+            wrote_sys = true;
+        }
+        if (!loop_notice.empty()) {
+            if (wrote_sys) q4_push_span(spans, "\n\n", false);
+            q4_push_span(spans, loop_notice, false);
         }
         q4_push_span(spans, "<|im_end|>", true);
         q4_push_span(spans, "\n", false);
@@ -414,6 +509,8 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
                 q4_push_span(spans, "\n", false);
             }
         } else if (m.role == "assistant") {
+            // Skip orphan empty assistant messages left behind by interrupted/restarted streams
+            if (m.content.empty() && m.reasoning.empty() && m.tool_calls.empty()) continue;
             q4_push_span(spans, "<|im_start|>", true);
             q4_push_span(spans, "assistant\n", false);
             if (!m.reasoning.empty()) {

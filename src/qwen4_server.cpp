@@ -253,11 +253,17 @@ public:
                host.c_str(), port, max_slots_);
         fflush(stdout);
 
+        listen_fd_.store(sfd, std::memory_order_relaxed);
         static constexpr int MAX_ACTIVE_CONNS = 128;
-        while (running_) {
+        while (running_ && !draining_.load(std::memory_order_relaxed)) {
             sockaddr_in cli{}; socklen_t clen = sizeof(cli);
             int cfd = accept(sfd, (sockaddr*)&cli, &clen);
             if (cfd < 0) continue;
+            if (draining_.load(std::memory_order_relaxed)) {
+                send_json(cfd, 503, "Service Unavailable", "{\"error\":{\"message\":\"Server restarting, please retry shortly\"}}");
+                close(cfd);
+                break;
+            }
             if (active_conns_.load(std::memory_order_relaxed) >= MAX_ACTIVE_CONNS) {
                 send_json(cfd, 503, "Service Unavailable", "{\"error\":{\"message\":\"Server busy (max concurrent connections reached)\"}}");
                 close(cfd);
@@ -274,8 +280,20 @@ public:
             }).detach();
         }
         close(sfd);
+        listen_fd_.store(-1, std::memory_order_relaxed);
+        // Graceful shutdown drain: wait up to 8s for in-flight requests to finish cleanly before stopping scheduler!
+        for (int w = 0; w < 80 && active_conns_.load(std::memory_order_relaxed) > 0; ++w) {
+            usleep(100000);
+        }
+        running_ = false;
         sched_cv_.notify_all();
         if (sched_thread_.joinable()) sched_thread_.join();
+    }
+
+    void request_graceful_shutdown() {
+        draining_.store(true, std::memory_order_relaxed);
+        int fd = listen_fd_.load(std::memory_order_relaxed);
+        if (fd >= 0) shutdown(fd, SHUT_RDWR);
     }
 
 private:
@@ -287,6 +305,8 @@ private:
     int max_ctx_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> draining_{false};
+    std::atomic<int>  listen_fd_{-1};
     std::atomic<uint64_t> req_counter_{0};
     std::atomic<uint64_t> thinking_forced_closes_{0};
     std::atomic<uint64_t> loop_breaks_{0};
@@ -956,7 +976,27 @@ private:
             if (!(rm.role == "user" && rm.content.empty() && rm.pieces.empty() && !extra_tools.empty())) msgs.push_back(std::move(rm));
         }
 
-        auto prompt_spans = build_qwen4_prompt_spans(msgs, req->tools, req->reasoning_effort, req->forced_tool_name, rf_schema, req->tool_required);
+        // Cross-turn agent tool-loop protection (breaks post-interruption A->A / A->B->A->B & stale-output loops!)
+        std::string loop_notice;
+        if (!req->tools.empty() && req->forced_tool_name.empty()) {
+            ToolLoopDiag ldiag = q4_detect_tool_loop(msgs);
+            if (ldiag.level == 1) {
+                loop_notice = "[LOOP-BREAK NOTICE]: Recent tool calls (" + ldiag.repeated_names +
+                              ") repeated without making progress. Do NOT repeat those same commands/arguments again; "
+                              "take a genuinely different step, or stop calling tools and report the current status/blocker clearly to the user.";
+                req->temperature = std::max(req->temperature, 0.35f);
+            } else if (ldiag.level >= 2 && !req->tool_required) {
+                // Hard circuit-breaker: pause tool emission for this 1 recovery turn so the agent cannot pile up context forever!
+                req->tools.clear();
+                loop_notice = "[LOOP-BREAK HALT]: Repeated identical tool calls (" + ldiag.repeated_names +
+                              ") were paused on this turn to prevent an infinite loop. Do NOT emit tool-call markup; "
+                              "briefly summarize what has already been tried, what results were observed, and ask the user how to proceed.";
+                req->temperature = std::max(req->temperature, 0.35f);
+                loop_breaks_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        auto prompt_spans = build_qwen4_prompt_spans(msgs, req->tools, req->reasoning_effort, req->forced_tool_name, rf_schema, req->tool_required, loop_notice);
         req->started_in_think = (req->forced_tool_name.empty() && req->reasoning_effort != "none");
 
         int32_t vis_start_id = tok_->special_id("<|vision_start|>"); if (vis_start_id < 0) vis_start_id = 248053;
@@ -2497,6 +2537,11 @@ private:
     }
 };
 
+static Qwen4HttpServer* g_active_srv = nullptr;
+static void handle_shutdown_sig(int) {
+    if (g_active_srv) g_active_srv->request_graceful_shutdown();
+}
+
 } // namespace mayun_q4
 
 int run_qwen4_server(const std::string& model_dir, const std::string& model_id, const std::string& host, int port, int max_slots, int max_ctx) {
@@ -2515,6 +2560,10 @@ int run_qwen4_server(const std::string& model_dir, const std::string& model_id, 
     }
 
     Qwen4HttpServer srv(&eng, &tok, &vis, model_id, max_slots, max_ctx);
+    g_active_srv = &srv;
+    signal(SIGTERM, handle_shutdown_sig);
+    signal(SIGINT,  handle_shutdown_sig);
     srv.run(host, port);
+    g_active_srv = nullptr;
     return 0;
 }
