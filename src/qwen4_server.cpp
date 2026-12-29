@@ -627,6 +627,11 @@ private:
     bool parse_max_tokens_field(const JsonVal& j, std::initializer_list<const char*> keys, int def_mt, int& out_mt, bool& explicit_mt, std::string& err) const {
         explicit_mt = false;
         out_mt = def_mt;
+        static const int max_out_cap = []() {
+            const char* v = getenv("MAYUN_MAX_OUTPUT_TOKENS");
+            return (v && atoi(v) > 0) ? atoi(v) : 200000;
+        }();
+        const int hard_cap = std::min(max_ctx_, max_out_cap);
         for (const char* k : keys) {
             const JsonVal* v = j.get(k);
             if (!v || v->type == JsonVal::Null) continue;
@@ -634,8 +639,8 @@ private:
                 err = std::string(k) + " must be an integer"; return false;
             }
             if (v->num < 1.0) { err = std::string(k) + " must be at least 1"; return false; }
-            if (v->num > (double)max_ctx_) {
-                err = std::string(k) + " exceeds maximum context length (" + std::to_string(max_ctx_) + ")"; return false;
+            if (v->num > (double)hard_cap) {
+                err = std::string(k) + " exceeds maximum allowed output tokens (" + std::to_string(hard_cap) + ")"; return false;
             }
             if (!explicit_mt) { out_mt = (int)v->num; explicit_mt = true; }
         }
@@ -1092,15 +1097,33 @@ private:
                format_usage_json(req) + "}\n\n";
     }
 
-    bool push_token(const std::shared_ptr<InferRequest>& req, int32_t tid, std::string& stop_acc) {
+    bool push_token(const std::shared_ptr<InferRequest>& req, int32_t tid, std::string& stop_acc, bool in_think = false) {
         if (req->cancelled.load(std::memory_order_relaxed)) return false;
-        if (!req->stop_seqs.empty()) {
+        static const int32_t tool_resp_id = tok_->special_id("<tool_response>");
+        if (!req->ignore_eos && !req->is_completions && tool_resp_id >= 0 && tid == tool_resp_id) {
+            return false;
+        }
+        const bool need_acc = !req->stop_seqs.empty() || (!req->ignore_eos && !req->is_completions);
+        if (need_acc) {
             stop_acc += tok_->decode_one(tid, true);
-            size_t cut = 0; std::string mseq;
-            if (find_earliest_stop(stop_acc, req->stop_seqs, cut, &mseq)) {
-                { std::lock_guard<std::mutex> lk(req->mtx); req->out_tokens.push_back(tid); req->stopped_by_seq = true; req->matched_stop_seq = mseq; }
-                req->cv.notify_one();
-                return false;
+            if (!req->stop_seqs.empty()) {
+                size_t cut = 0; std::string mseq;
+                if (find_earliest_stop(stop_acc, req->stop_seqs, cut, &mseq)) {
+                    { std::lock_guard<std::mutex> lk(req->mtx); req->out_tokens.push_back(tid); req->stopped_by_seq = true; req->matched_stop_seq = mseq; }
+                    req->cv.notify_one();
+                    return false;
+                }
+            } else if (stop_acc.size() > 64) {
+                stop_acc.erase(0, stop_acc.size() - 64);
+            }
+            if (!in_think && !req->ignore_eos && !req->is_completions) {
+                static const std::string kDsmlFull = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>";
+                static const std::string kDsmlAsc  = "</|DSML|function_calls>";
+                if (stop_acc.find(kDsmlFull) != std::string::npos || stop_acc.find(kDsmlAsc) != std::string::npos) {
+                    { std::lock_guard<std::mutex> lk(req->mtx); req->out_tokens.push_back(tid); req->stopped_by_seq = true; }
+                    req->cv.notify_one();
+                    return false;
+                }
             }
         }
         { std::lock_guard<std::mutex> lk(req->mtx); req->out_tokens.push_back(tid); }
@@ -2224,7 +2247,7 @@ private:
                         a.prev2 = a.prev1; a.prev1 = a.cur; a.cur = tok;
                         a.generated++;
                         bool guard_ok = update_think_guard(a, tok, seq_base + (size_t)i + 1);
-                        bool keep = guard_ok && push_token(a.req, tok, a.sacc);
+                        bool keep = guard_ok && push_token(a.req, tok, a.sacc, a.in_think);
                         bool hit_eos = (!a.req->ignore_eos && (tok == eos1 || tok == eos2));
                         if (!keep || hit_eos || a.generated >= a.req->max_tokens || a.req->cancelled.load()) {
                             done = true; break;
@@ -2298,7 +2321,7 @@ private:
                                 a.prev2 = a.prev1; a.prev1 = a.cur; a.cur = tok;
                                 a.generated++;
                                 bool guard_ok = update_think_guard(a, tok, seq_base + (size_t)k + 1);
-                                bool keep = guard_ok && push_token(a.req, tok, a.sacc);
+                                bool keep = guard_ok && push_token(a.req, tok, a.sacc, a.in_think);
                                 bool hit_eos = (!a.req->ignore_eos && (tok == eos1 || tok == eos2));
                                 if (!keep || hit_eos || a.generated >= a.req->max_tokens || a.req->cancelled.load()) {
                                     done = true; break;
@@ -2345,7 +2368,7 @@ private:
                                 a.pos++; a.generated++;
                                 a.full_seq.push_back(nxt);
                                 bool guard_ok = update_think_guard(a, nxt, a.full_seq.size());
-                                bool keep = guard_ok && push_token(a.req, nxt, a.sacc);
+                                bool keep = guard_ok && push_token(a.req, nxt, a.sacc, a.in_think);
                                 bool hit_eos = (!a.req->ignore_eos && (nxt == eos1 || nxt == eos2));
                                 if (!keep || hit_eos || a.generated >= a.req->max_tokens || a.pos >= a.kv_cap - 2 || a.req->cancelled.load()) {
                                     if (eng_->dflash_stats_enabled() && a.df_steps > 0) {

@@ -289,7 +289,8 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
     } else if (reasoning_effort == "medium" || reasoning_effort == "enabled") {
         r_instr = "Reasoning effort is set to medium. Think clearly and concisely before giving a direct, accurate answer.";
     } else if (reasoning_effort == "high" || reasoning_effort == "xhigh") {
-        r_instr = "Reasoning effort is set to high. Think carefully and verify calculations and facts, then give a concise, accurate final answer without fabricating unverified information.";
+        r_instr = "Reasoning effort is set to high. Think carefully and verify calculations and facts, then give a concise, accurate final answer without fabricating unverified information. "
+                  "When you cannot verify a requested fact or future event, state that briefly and stop without adding unverified background facts or prior-year examples.";
     }
 
     std::vector<PromptSpan> spans;
@@ -310,11 +311,24 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
                      "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
                      "</function>\n", false);
         q4_push_span(spans, "</tool_call>", true);
+        q4_push_span(spans, "\n\nWhen multiple function calls are needed in parallel, emit multiple consecutive ", false);
+        q4_push_span(spans, "<tool_call>", true);
+        q4_push_span(spans, " blocks:\n\n", false);
+        q4_push_span(spans, "<tool_call>", true);
+        q4_push_span(spans, "\n<function=fn_a>\n<parameter=arg>\nval_a\n</parameter>\n</function>\n", false);
+        q4_push_span(spans, "</tool_call>", true);
+        q4_push_span(spans, "\n", false);
+        q4_push_span(spans, "<tool_call>", true);
+        q4_push_span(spans, "\n<function=fn_b>\n<parameter=arg>\nval_b\n</parameter>\n</function>\n", false);
+        q4_push_span(spans, "</tool_call>", true);
         q4_push_span(spans, "\n\n<IMPORTANT>\nReminder:\n"
                      "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ", false);
         q4_push_span(spans, "<tool_call></tool_call>", true);
         q4_push_span(spans, " XML tags\n"
                      "- Required parameters MUST be specified\n"
+                     "- When the user asks about multiple items/cities/tasks, emit ALL required ", false);
+        q4_push_span(spans, "<tool_call></tool_call>", true);
+        q4_push_span(spans, " blocks in one response\n"
                      "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
                      "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
                      "</IMPORTANT>", false);
@@ -326,17 +340,28 @@ inline std::vector<PromptSpan> build_qwen4_prompt_spans(
         q4_push_span(spans, "\n", false);
     } else {
         static const char* kNoToolsBoundary =
-            "You have no external tools, shell, web search, or file access in this session; "
-            "never emit tool-call markup, simulate tool output, or fabricate unavailable data. "
-            "When a request requires unavailable tools or unverifiable facts, state so briefly and stop.";
+            "No external tools, shell, web search, or file access are available in this session. "
+            "Never emit tool-call markup, simulate web searches or command outputs, or fabricate live data; "
+            "if live or external access is needed, explicitly state you do not have access.";
+        bool custom_tool_sys = !sys_text.empty() && (
+            sys_text.find("DSML") != std::string::npos ||
+            sys_text.find("<tools>") != std::string::npos ||
+            sys_text.find("function_calls") != std::string::npos);
         q4_push_span(spans, "<|im_start|>", true);
         q4_push_span(spans, "system\n", false);
+        bool wrote_sys = false;
         if (!r_instr.empty()) {
-            q4_push_span(spans, r_instr + "\n\n", false);
+            q4_push_span(spans, r_instr, false);
+            wrote_sys = true;
         }
-        q4_push_span(spans, kNoToolsBoundary, false);
+        if (!custom_tool_sys) {
+            if (wrote_sys) q4_push_span(spans, "\n\n", false);
+            q4_push_span(spans, kNoToolsBoundary, false);
+            wrote_sys = true;
+        }
         if (!sys_text.empty()) {
-            q4_push_span(spans, "\n\n" + sys_text, false);
+            if (wrote_sys) q4_push_span(spans, "\n\n", false);
+            q4_push_span(spans, sys_text, false);
         }
         q4_push_span(spans, "<|im_end|>", true);
         q4_push_span(spans, "\n", false);
@@ -829,6 +854,35 @@ inline ParsedQwen4Output parse_qwen4_output(
             if (!res.tool_calls.empty()) {
                 res.content = res.content.substr(0, ds) + ((de != std::string::npos) ? res.content.substr(de + fc_close.size()) : "");
                 break;
+            }
+        }
+    }
+    // Format 6 Fallback: Bare/fenced JSON array `[{"name":..., "arguments":...}, ...]` matching declared tools
+    if (res.tool_calls.empty() && !tools.empty()) {
+        size_t a_s = res.content.find('['), a_e = res.content.rfind(']');
+        if (a_s != std::string::npos && a_e != std::string::npos && a_e > a_s) {
+            JsonVal arr;
+            if (MiniJson::parse(res.content.substr(a_s, a_e - a_s + 1), arr) && arr.type == JsonVal::Array && !arr.arr.empty()) {
+                std::vector<ToolCallItem> parsed_arr;
+                bool all_valid = true;
+                for (const auto& el : arr.arr) {
+                    if (el.type != JsonVal::Object || !el.get("name") || !find_tdef(el.get("name")->as_str())) { all_valid = false; break; }
+                    std::string fn_name = el.get("name")->as_str();
+                    std::string args = "{}";
+                    if (const JsonVal* a = el.get("arguments")) {
+                        if (a->type == JsonVal::String) {
+                            JsonVal inner;
+                            args = (MiniJson::parse(a->str, inner) && inner.type == JsonVal::Object) ? MiniJson::stringify(inner) : a->str;
+                        } else {
+                            args = MiniJson::stringify(*a);
+                        }
+                    }
+                    parsed_arr.push_back({"call_" + req_id + "_" + std::to_string(parsed_arr.size()), fn_name, args});
+                }
+                if (all_valid && !parsed_arr.empty()) {
+                    res.tool_calls = std::move(parsed_arr);
+                    res.content.clear();
+                }
             }
         }
     }
