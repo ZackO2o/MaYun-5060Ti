@@ -2029,32 +2029,168 @@ private:
                 }
             }
 
-            // 3. Shortest-Remaining-Prefill-First (SRPF) Chunked-Prefill + System-Boundary Prefix Cache (ZERO HoL TTFT!)
+            // 3. Shortest-Remaining-Prefill-First (SRPF) Packed Multi-Seq TBO Prefill + Single-Seq Chunked-Prefill
             if (!prefilling.empty()) {
-                size_t best_i = 0;
-                int best_rem = (int)prefilling[0].req->prompt_ids.size() - prefilling[0].off;
-                for (size_t i = 1; i < prefilling.size(); ++i) {
-                    if (prefilling[i].req->cancelled.load()) { best_i = i; break; }
-                    int r = (int)prefilling[i].req->prompt_ids.size() - prefilling[i].off;
-                    if (r < best_rem) { best_rem = r; best_i = i; }
-                }
-                auto& pj = prefilling[best_i];
-                if (pj.req->cancelled.load()) {
-                    finish_req(pj.req, 0);
-                    release_slot(pj.sid, pj.blk0, pj.nblks);
-                    prefilling.erase(prefilling.begin() + (ptrdiff_t)best_i);
-                } else {
+                auto promote_prefill_to_active = [&](PrefillJob& pj, const TopKCandidate* top_ptr, int fk) {
                     int plen = (int)pj.req->prompt_ids.size();
-                    int store_L = pj.stored_prefix ? 0 : compute_store_L(pj.req);
-                    int sys_store_L = 0;
-                    if (!pj.stored_sys_prefix && !pj.req->is_completions && store_L > 256) {
-                        for (int i = 256; i < store_L; ++i) {
-                            if (pj.req->prompt_ids[i] == eos2) {
-                                int cand = i & ~3;
-                                if (cand >= 256 && cand < store_L) { sys_store_L = cand; break; }
-                            }
+                    uint64_t rng = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() + (uint64_t)pj.sid * 0xBF58476D1CE4E5B9ULL);
+                    int32_t first = sample_topk_candidates(top_ptr, fk, pj.req->temperature, pj.req->top_p, rng);
+                    std::string sacc;
+                    bool keep = push_token(pj.req, first, sacc);
+                    bool hit_eos = (!pj.req->ignore_eos && (first == eos1 || first == eos2));
+                    if (!keep || hit_eos || pj.req->max_tokens <= 1 || pj.req->cancelled.load()) {
+                        finish_req(pj.req, 1);
+                        release_slot(pj.sid, pj.blk0, pj.nblks);
+                        return;
+                    }
+                    int32_t p1 = (plen >= 1) ? pj.req->prompt_ids[plen - 1] : eos1;
+                    int32_t p2 = (plen >= 2) ? pj.req->prompt_ids[plen - 2] : eos1;
+                    ActiveJob aj;
+                    aj.sid = pj.sid; aj.blk0 = pj.blk0; aj.nblks = pj.nblks; aj.kv_cap = pj.kv_cap;
+                    aj.req = pj.req;
+                    aj.cur = first; aj.prev1 = p1; aj.prev2 = p2;
+                    aj.pos = plen; aj.generated = 1; aj.rng = rng;
+                    aj.sacc = std::move(sacc);
+                    aj.full_seq = pj.req->prompt_ids;
+                    aj.full_seq.push_back(first);
+                    aj.in_think = pj.req->started_in_think && (think_end_id >= 0);
+                    if (aj.in_think) {
+                        if (pj.req->thinking_budget > 0) {
+                            int rsv = std::clamp(pj.req->max_tokens / 4, 64, 1024);
+                            aj.think_budget = std::min(pj.req->thinking_budget, std::max(16, pj.req->max_tokens - rsv));
+                        } else {
+                            // Single scale-invariant reserve-first budget formula (zero task-specific heuristics!)
+                            const std::string& reff = pj.req->reasoning_effort;
+                            int effort_cap = (reff == "low") ? cap_think_low : ((reff == "high") ? cap_think_high : ((reff == "xhigh") ? cap_think_xhigh : cap_think_med));
+                            int effort_pct = (reff == "low") ? 30 : ((reff == "high") ? 55 : ((reff == "xhigh") ? 65 : 40));
+                            int avail = pj.req->max_tokens - std::min(312, (pj.req->max_tokens * 4) / 5);
+                            aj.think_budget = std::min(effort_cap, std::max(12, (avail * effort_pct) / 100));
+                        }
+                        update_think_guard(aj, first, aj.full_seq.size());
+                    }
+                    active.push_back(std::move(aj));
+                };
+
+                auto find_sys_store_L = [&](const PrefillJob& pj, int store_L) -> int {
+                    if (pj.stored_sys_prefix || pj.req->is_completions || store_L <= 256) return 0;
+                    for (int i = 256; i < store_L; ++i) {
+                        if (pj.req->prompt_ids[i] == eos2) {
+                            int cand = i & ~3;
+                            if (cand >= 256 && cand < store_L) return cand;
+                            break;
                         }
                     }
+                    return 0;
+                };
+
+                // Reap any cancelled prefilling jobs first
+                for (size_t i = 0; i < prefilling.size(); ) {
+                    if (prefilling[i].req->cancelled.load()) {
+                        finish_req(prefilling[i].req, 0);
+                        release_slot(prefilling[i].sid, prefilling[i].blk0, prefilling[i].nblks);
+                        prefilling.erase(prefilling.begin() + (ptrdiff_t)i);
+                    } else {
+                        ++i;
+                    }
+                }
+
+                // P0: Pack >=2 concurrent text-only prefill jobs into 2 balanced FP8-wire TBO micro-batches!
+                static bool no_packed_pf = (getenv("MAYUN_NO_PACKED_PREFILL") != nullptr && atoi(getenv("MAYUN_NO_PACKED_PREFILL")) != 0);
+                bool did_packed = false;
+                if (!no_packed_pf && prefilling.size() >= 2) {
+                    std::vector<size_t> elig;
+                    elig.reserve(prefilling.size());
+                    for (size_t i = 0; i < prefilling.size(); ++i) {
+                        const auto& pj = prefilling[i];
+                        if (pj.req->vis_splices.empty() && !pj.req->want_prompt_logprobs &&
+                            (int)pj.req->prompt_ids.size() > pj.off) {
+                            elig.push_back(i);
+                        }
+                    }
+                    if (elig.size() >= 2) {
+                        std::sort(elig.begin(), elig.end(), [&](size_t a, size_t b) {
+                            return ((int)prefilling[a].req->prompt_ids.size() - prefilling[a].off) <
+                                   ((int)prefilling[b].req->prompt_ids.size() - prefilling[b].off);
+                        });
+                        int mb_cap = active.empty() ? eng_->max_chunk_M() : std::min(eng_->max_chunk_M(), 1024);
+                        std::vector<Qwen4Engine::PackedPrefillSeg> segs[2];
+                        struct PackedMeta { size_t pj_idx; int store_L; int sys_store_L; };
+                        std::vector<PackedMeta> metas[2];
+                        int M_mb[2] = {0, 0};
+                        int batch_fk = 4;
+
+                        for (size_t idx : elig) {
+                            const auto& pj = prefilling[idx];
+                            int mb = (M_mb[0] <= M_mb[1]) ? 0 : 1;
+                            int room = mb_cap - M_mb[mb];
+                            if (room <= 0) {
+                                mb = 1 - mb;
+                                room = mb_cap - M_mb[mb];
+                                if (room <= 0) break;
+                            }
+                            int plen = (int)pj.req->prompt_ids.size();
+                            // Preserve system prefix cache and long-prompt (>=4K) prefix cache; skip redundant 4-tok tail split on concurrent short prompts!
+                            int store_L = (!pj.stored_prefix && plen >= 4096) ? compute_store_L(pj.req) : 0;
+                            int sys_store_L = find_sys_store_L(pj, pj.stored_prefix ? 0 : compute_store_L(pj.req));
+                            int target = plen;
+                            if (sys_store_L > pj.off && sys_store_L < plen) target = sys_store_L;
+                            else if (store_L > pj.off && store_L < plen)    target = store_L;
+                            int rem_seg = target - pj.off;
+                            if (rem_seg <= 0) continue;
+                            // Avoid slicing a whole prompt into a tiny fragment when micro-batch is already >=70% full (cuts avg TTFT!)
+                            if (M_mb[mb] >= (mb_cap * 7) / 10 && rem_seg > room && rem_seg <= mb_cap) continue;
+                            int take = std::min(room, rem_seg);
+                            bool want_lm = (pj.off + take >= plen);
+                            if (want_lm && pj.req->temperature > 1e-5f) batch_fk = 64;
+                            segs[mb].push_back({pj.sid, &pj.req->prompt_ids, pj.off, take, 0, want_lm});
+                            metas[mb].push_back({idx, store_L, sys_store_L});
+                            M_mb[mb] += take;
+                        }
+
+                        if (!segs[0].empty() && !segs[1].empty()) {
+                            auto packed_top = eng_->prefill_packed_batch(segs[0], segs[1], batch_fk);
+                            std::vector<size_t> done_indices;
+                            int lm_cursor = 0;
+                            for (int mb = 0; mb < 2; ++mb) {
+                                for (size_t k = 0; k < segs[mb].size(); ++k) {
+                                    auto& pj = prefilling[metas[mb][k].pj_idx];
+                                    const auto& s = segs[mb][k];
+                                    pj.off += s.len;
+                                    int sys_L = metas[mb][k].sys_store_L;
+                                    int st_L  = metas[mb][k].store_L;
+                                    if (sys_L > 0 && !pj.stored_sys_prefix && pj.off == sys_L) {
+                                        eng_->prefix_cache_store(pj.sid, pj.req->cache_salt, pj.req->prompt_ids, sys_L, nullptr);
+                                        pj.stored_sys_prefix = true;
+                                    }
+                                    if (st_L > 0 && !pj.stored_prefix && pj.off == st_L && st_L < (int)pj.req->prompt_ids.size()) {
+                                        eng_->prefix_cache_store(pj.sid, pj.req->cache_salt, pj.req->prompt_ids, st_L, nullptr);
+                                        pj.stored_prefix = true;
+                                    }
+                                    if (s.want_lm) {
+                                        promote_prefill_to_active(pj, packed_top.data() + (size_t)lm_cursor * batch_fk, batch_fk);
+                                        ++lm_cursor;
+                                        done_indices.push_back(metas[mb][k].pj_idx);
+                                    }
+                                }
+                            }
+                            std::sort(done_indices.rbegin(), done_indices.rend());
+                            for (size_t di : done_indices) prefilling.erase(prefilling.begin() + (ptrdiff_t)di);
+                            did_packed = true;
+                        }
+                    }
+                }
+
+                if (!did_packed && !prefilling.empty()) {
+                    size_t best_i = 0;
+                    int best_rem = (int)prefilling[0].req->prompt_ids.size() - prefilling[0].off;
+                    for (size_t i = 1; i < prefilling.size(); ++i) {
+                        int r = (int)prefilling[i].req->prompt_ids.size() - prefilling[i].off;
+                        if (r < best_rem) { best_rem = r; best_i = i; }
+                    }
+                    auto& pj = prefilling[best_i];
+                    int plen = (int)pj.req->prompt_ids.size();
+                    int store_L = pj.stored_prefix ? 0 : compute_store_L(pj.req);
+                    int sys_store_L = find_sys_store_L(pj, store_L);
                     int fk = (pj.req->temperature <= 1e-5f) ? 4 : 64;
                     const auto* vsplices = pj.req->vis_splices.empty() ? nullptr : &pj.req->vis_splices;
                     const auto* vstamps  = pj.req->img_stamps.empty()  ? nullptr : &pj.req->img_stamps;
@@ -2115,43 +2251,7 @@ private:
                     }
 
                     if (is_final) {
-                        uint64_t rng = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() + (uint64_t)pj.sid * 0xBF58476D1CE4E5B9ULL);
-                        int32_t first = sample_topk_candidates(top.data(), fk, pj.req->temperature, pj.req->top_p, rng);
-                        std::string sacc;
-                        bool keep = push_token(pj.req, first, sacc);
-                        bool hit_eos = (!pj.req->ignore_eos && (first == eos1 || first == eos2));
-                        if (!keep || hit_eos || pj.req->max_tokens <= 1 || pj.req->cancelled.load()) {
-                            finish_req(pj.req, 1);
-                            release_slot(pj.sid, pj.blk0, pj.nblks);
-                        } else {
-                            int n = plen;
-                            int32_t p1 = (n >= 1) ? pj.req->prompt_ids[n - 1] : eos1;
-                            int32_t p2 = (n >= 2) ? pj.req->prompt_ids[n - 2] : eos1;
-                            ActiveJob aj;
-                            aj.sid = pj.sid; aj.blk0 = pj.blk0; aj.nblks = pj.nblks; aj.kv_cap = pj.kv_cap;
-                            aj.req = pj.req;
-                            aj.cur = first; aj.prev1 = p1; aj.prev2 = p2;
-                            aj.pos = n; aj.generated = 1; aj.rng = rng;
-                            aj.sacc = std::move(sacc);
-                            aj.full_seq = pj.req->prompt_ids;
-                            aj.full_seq.push_back(first);
-                            aj.in_think = pj.req->started_in_think && (think_end_id >= 0);
-                            if (aj.in_think) {
-                                if (pj.req->thinking_budget > 0) {
-                                    int rsv = std::clamp(pj.req->max_tokens / 4, 64, 1024);
-                                    aj.think_budget = std::min(pj.req->thinking_budget, std::max(16, pj.req->max_tokens - rsv));
-                                } else {
-                                    // Single scale-invariant reserve-first budget formula (zero task-specific heuristics!)
-                                    const std::string& reff = pj.req->reasoning_effort;
-                                    int effort_cap = (reff == "low") ? cap_think_low : ((reff == "high") ? cap_think_high : ((reff == "xhigh") ? cap_think_xhigh : cap_think_med));
-                                    int effort_pct = (reff == "low") ? 30 : ((reff == "high") ? 55 : ((reff == "xhigh") ? 65 : 40));
-                                    int avail = pj.req->max_tokens - std::min(312, (pj.req->max_tokens * 4) / 5);
-                                    aj.think_budget = std::min(effort_cap, std::max(12, (avail * effort_pct) / 100));
-                                }
-                                update_think_guard(aj, first, aj.full_seq.size());
-                            }
-                            active.push_back(std::move(aj));
-                        }
+                        promote_prefill_to_active(pj, top.data(), fk);
                         prefilling.erase(prefilling.begin() + (ptrdiff_t)best_i);
                     }
                 }

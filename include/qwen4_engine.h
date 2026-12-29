@@ -8,6 +8,9 @@
 #include <memory>
 #include <unordered_map>
 #include <functional>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 
 namespace mayun_q4 {
 
@@ -28,6 +31,7 @@ public:
     const Qwen4Config& config() const { return cfg_; }
     int gpu_kv_cap() const { return kv_[0].gpu_cap; }
     int max_slots() const { return max_slots_; }
+    int max_chunk_M() const { return max_chunk_M_; }
 
     void configure_slot(int slot_id, int kv_base, int kv_cap);
     void reset_slot_state(int slot_id); // Zeroes GDN SSM + Conv + PLE history for a new prompt!
@@ -49,6 +53,22 @@ public:
         std::function<bool()> should_yield = nullptr,
         int* out_done = nullptr,
         const std::vector<VisualSplice>* visual_splices = nullptr
+    );
+
+    // 100% Original MaYun P0: Multi-Sequence Packed TBO Prefill (packs K concurrent prompts into 2 FP8-wire TBO micro-batches!)
+    struct PackedPrefillSeg {
+        int slot_id = 0;
+        const std::vector<int32_t>* tokens = nullptr;
+        int off = 0;       // start offset inside *tokens
+        int len = 0;       // number of tokens packed in this batch
+        int tok_off = 0;   // internal row offset inside its micro-batch (filled by engine)
+        bool want_lm = false; // true iff this segment reaches the end of its prompt and needs first-token logits
+    };
+    // Returns concatenated top-K candidates [W * topk] for all segments with want_lm==true (segs0 in order, then segs1 in order).
+    std::vector<TopKCandidate> prefill_packed_batch(
+        std::vector<PackedPrefillSeg>& segs0,
+        std::vector<PackedPrefillSeg>& segs1,
+        int topk = 8
     );
 
     // MaYun V1.0.0 Single-Step Hybrid CopyWin(K<=15) + Survival-K DFlash2 Speculative Round
@@ -448,7 +468,67 @@ private:
     __nv_bfloat16* load_bf16_vec(const mayun::SafetensorsDir& st, const std::string& name, int gpu, int off = 0, int cnt = -1);
     void load_moe_layer_nvfp4(const mayun::SafetensorsDir& st, int l, int gpu, MoELayerNVFP4& out);
     void load_ple_host_table(const mayun::SafetensorsDir& st);
+    struct HostGatherPool {
+        static constexpr int N_WORKERS = 15;
+        std::vector<std::thread> workers;
+        std::mutex mtx;
+        std::condition_variable cv_start, cv_done;
+        std::function<void(int, int)> fn;
+        int total = 0, active_w = 0, pending = 0;
+        uint64_t gen = 0;
+        bool stop = false;
+        HostGatherPool() {
+            workers.reserve(N_WORKERS);
+            for (int w = 0; w < N_WORKERS; ++w) {
+                workers.emplace_back([this, w]() {
+                    uint64_t my_gen = 0;
+                    while (true) {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_start.wait(lk, [&]{ return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        int aw = active_w, tot = total;
+                        auto f = fn;
+                        lk.unlock();
+                        if (w < aw) {
+                            int nt = aw + 1;
+                            int step = (tot + nt - 1) / nt;
+                            int s = std::min(tot, (w + 1) * step);
+                            int e = std::min(tot, (w + 2) * step);
+                            if (s < e) f(s, e);
+                        }
+                        std::lock_guard<std::mutex> dlk(mtx);
+                        if (--pending == 0) cv_done.notify_one();
+                    }
+                });
+            }
+        }
+        ~HostGatherPool() {
+            { std::lock_guard<std::mutex> lk(mtx); stop = true; }
+            cv_start.notify_all();
+            for (auto& t : workers) if (t.joinable()) t.join();
+        }
+        void run(int n_items, int max_threads, std::function<void(int, int)> task) {
+            if (n_items <= 0) return;
+            int nt = std::min(std::max(max_threads, 1), N_WORKERS + 1);
+            if (nt <= 1 || n_items < 64) { task(0, n_items); return; }
+            int aw = nt - 1;
+            int step = (n_items + nt - 1) / nt;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                fn = task; total = n_items; active_w = aw; pending = N_WORKERS; ++gen;
+            }
+            cv_start.notify_all();
+            task(0, std::min(n_items, step));
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]{ return pending == 0; });
+            fn = nullptr;
+        }
+    };
+    HostGatherPool host_pool_;
+
     void gather_ple_embeddings_host(const std::vector<int32_t>& seq_toks, int off, int M, int mb = 0);
+    void gather_ple_embeddings_packed(const std::vector<PackedPrefillSeg>& segs, int M_tot, int mb);
     void gather_ple_embeddings_batched(const std::vector<int32_t>& cur_toks, const std::vector<std::pair<int32_t, int32_t>>& prev2);
 
     void allreduce_dma_bf16(int M);
@@ -458,6 +538,7 @@ private:
     void run_hc_read_gpu(int gpu, const HCWeights& hc, int M, cudaStream_t stream, __nv_bfloat16* x_in_out = nullptr, bool hc_already_normed = false, bool prefill_norm_done = false);
     void run_mlp_moe_gpu(int gpu, const LayerWeights& lw, int M, bool use_grouped_tc, bool use_uva, cudaStream_t stream, bool skip_hc = false, bool hc_already_normed = false, const __nv_bfloat16* next_hc_norm = nullptr, bool exact_act_bf16 = false);
     void run_layer_single_seq_gpu(int gpu, int l, int lin_i, int full_i, int slot_id, int M, int start_pos, bool use_uva, bool record_verify, bool capture_taps, cudaStream_t stream, bool skip_hc_and_ple = false, int qsa_sp2_phase = 0, bool hc_already_normed = false, int pingpong_parity = -1);
+    void run_layer_packed_gpu(int gpu, int l, int lin_i, int full_i, const std::vector<PackedPrefillSeg>& segs, int M, bool capture_taps, cudaStream_t stream);
     void run_moe_prefill_tc_gpu(int gpu, const LayerWeights& lw, int M, cudaStream_t stream, bool exact_act_bf16 = false);
     void run_forward_single_seq_uva_gpu(int gpu, int slot_id, int M, int start_pos, int topk, bool record_verify, bool capture_taps, cudaStream_t stream, int pingpong_parity = -1);
     void run_lm_head_gpu(int gpu, int M, int row_off, int topk, cudaStream_t stream, bool hc_already_normed = false);

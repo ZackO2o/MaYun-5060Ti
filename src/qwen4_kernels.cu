@@ -867,6 +867,56 @@ __global__ void ple_dilated_conv_inject_kernel(
     }
 }
 
+// 100% Original MaYun P1: 2D Time-Split PLE Dilated Conv1D (zero serial M loop, 100% 36-SM saturation, 0 spills!)
+__global__ void ple_dilated_conv_inject_timesplit_kernel(
+    __nv_bfloat16* __restrict__ R,             // [M, 8192]
+    const __nv_bfloat16* __restrict__ u,       // [M, 8192]
+    const __nv_bfloat16* __restrict__ c_in,    // [M, 8192]
+    const __nv_bfloat16* __restrict__ conv_w,  // [8192, 4]
+    const __nv_bfloat16* __restrict__ hist,    // [9, 8192]
+    int M, int C_tot, int start_pos, int slice_len
+) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= C_tot) return;
+    int m0 = blockIdx.y * slice_len;
+    if (m0 >= M) return;
+    int m1 = min(M, m0 + slice_len);
+
+    float w0 = __bfloat162float(conv_w[ch * 4 + 0]);
+    float w1 = __bfloat162float(conv_w[ch * 4 + 1]);
+    float w2 = __bfloat162float(conv_w[ch * 4 + 2]);
+    float w3 = __bfloat162float(conv_w[ch * 4 + 3]);
+
+    auto load_c = [&](int idx) -> float {
+        if (idx >= 0) return __bfloat162float(c_in[(size_t)idx * C_tot + ch]);
+        return (start_pos == 0) ? 0.0f : __bfloat162float(hist[(size_t)(9 + idx) * C_tot + ch]);
+    };
+
+    for (int m = m0; m < m1; ++m) {
+        float c0 = load_c(m - 9);
+        float c1 = load_c(m - 6);
+        float c2 = load_c(m - 3);
+        float c3 = __bfloat162float(c_in[(size_t)m * C_tot + ch]);
+        float conv_val = w0 * c0 + w1 * c1 + w2 * c2 + w3 * c3;
+        size_t off = (size_t)m * C_tot + ch;
+        float add = __bfloat162float(u[off]) + fast_silu(conv_val);
+        R[off] = __float2bfloat16(__bfloat162float(R[off]) + add);
+    }
+}
+
+__global__ void ple_dilated_conv_save_hist_kernel(
+    const __nv_bfloat16* __restrict__ c_in,    // [M, 8192]
+    __nv_bfloat16* __restrict__ hist,          // [9, 8192]
+    int M, int C_tot
+) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= C_tot) return;
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        hist[(size_t)k * C_tot + ch] = c_in[(size_t)(M - 9 + k) * C_tot + ch];
+    }
+}
+
 __global__ void ple_dilated_conv_inject_batched_kernel(
     __nv_bfloat16* __restrict__ R,             // [B, 8192]
     const __nv_bfloat16* __restrict__ u,       // [B, 8192]
@@ -5692,6 +5742,25 @@ void launch_hc_inject_add_bf16(
     hc_inject_add_bf16_kernel<<<M, 256, 0, stream>>>(X, y_local, y_peer, inj_logits, M, H, inj_scale);
 }
 
+void launch_ple_dilated_conv_only(
+    __nv_bfloat16* R, const __nv_bfloat16* d_tmp_u, const __nv_bfloat16* d_tmp_c,
+    const __nv_bfloat16* conv1d_w, __nv_bfloat16* d_ple_hist,
+    int M, int H, int start_pos, cudaStream_t stream
+) {
+    int C_tot = 4 * H;
+    int gx = (C_tot + 255) / 256;
+    if (M >= 64) {
+        int slice_len = (M >= 512) ? 32 : 16;
+        int gy = (M + slice_len - 1) / slice_len;
+        ple_dilated_conv_inject_timesplit_kernel<<<dim3(gx, gy), 256, 0, stream>>>(
+            R, d_tmp_u, d_tmp_c, conv1d_w, d_ple_hist, M, C_tot, start_pos, slice_len
+        );
+        ple_dilated_conv_save_hist_kernel<<<gx, 256, 0, stream>>>(d_tmp_c, d_ple_hist, M, C_tot);
+    } else {
+        ple_dilated_conv_inject_kernel<<<gx, 256, 0, stream>>>(R, d_tmp_u, d_tmp_c, conv1d_w, d_ple_hist, M, C_tot, start_pos);
+    }
+}
+
 void launch_ple_gate_conv_inject(
     __nv_bfloat16* R, const __nv_bfloat16* k_normed, const __nv_bfloat16* q_normed, const __nv_bfloat16* v,
     const __nv_bfloat16* norm_conv_w, const __nv_bfloat16* conv1d_w, __nv_bfloat16* d_ple_hist,
@@ -5699,8 +5768,7 @@ void launch_ple_gate_conv_inject(
 ) {
     ple_signed_sqrt_gate_kernel<<<dim3(M, 4), 256, 0, stream>>>(k_normed, q_normed, v, d_tmp_u, M, H);
     launch_grouped_rmsnorm_bf16(d_tmp_u, norm_conv_w, d_tmp_c, M, 4, H, eps, w_offset, stream);
-    int C_tot = 4 * H;
-    ple_dilated_conv_inject_kernel<<<(C_tot + 255) / 256, 256, 0, stream>>>(R, d_tmp_u, d_tmp_c, conv1d_w, d_ple_hist, M, C_tot, start_pos);
+    launch_ple_dilated_conv_only(R, d_tmp_u, d_tmp_c, conv1d_w, d_ple_hist, M, H, start_pos, stream);
 }
 
 void launch_ple_gate_conv_prep(
@@ -5710,15 +5778,6 @@ void launch_ple_gate_conv_prep(
 ) {
     ple_signed_sqrt_gate_kernel<<<dim3(M, 4), 256, 0, stream>>>(k_normed, q_normed, v, d_tmp_u, M, H);
     launch_grouped_rmsnorm_bf16(d_tmp_u, norm_conv_w, d_tmp_c, M, 4, H, eps, w_offset, stream);
-}
-
-void launch_ple_dilated_conv_only(
-    __nv_bfloat16* R, const __nv_bfloat16* d_tmp_u, const __nv_bfloat16* d_tmp_c,
-    const __nv_bfloat16* conv1d_w, __nv_bfloat16* d_ple_hist,
-    int M, int H, int start_pos, cudaStream_t stream
-) {
-    int C_tot = 4 * H;
-    ple_dilated_conv_inject_kernel<<<(C_tot + 255) / 256, 256, 0, stream>>>(R, d_tmp_u, d_tmp_c, conv1d_w, d_ple_hist, M, C_tot, start_pos);
 }
 
 void launch_ple_gate_conv_inject_batched(
